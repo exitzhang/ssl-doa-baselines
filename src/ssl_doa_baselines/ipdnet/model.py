@@ -1,4 +1,4 @@
-"""IPDnet baseline wrapper: shared 48->16 kHz front end + fixed-array backbone.
+"""IPDnet baseline wrapper: configurable DP-IPD front end + fixed-array backbone.
 
 Training and inference both use clip-level aggregation followed by
 permutation-invariant DP-IPD MSE.  Decoding uses the per-track projection

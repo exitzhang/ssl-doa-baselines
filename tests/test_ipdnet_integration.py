@@ -10,6 +10,7 @@ from torch.utils.data import DataLoader
 from ssl_doa_baselines import cli, working_point
 from ssl_doa_baselines.api import (build_model, load_model, predict,
                                    predict_native, save_checkpoint)
+from ssl_doa_baselines.config import load_toml
 from ssl_doa_baselines.dpipd_tracks import TrackDPIPD
 
 MIC = [
@@ -19,15 +20,19 @@ MIC = [
 ]
 
 
-def _ipdnet():
+def _ipdnet(stft_sample_rate=16000):
     return build_model("ipdnet", {
         "mic_positions": MIC, "n_az": 37, "hidden_size": 32,
         "hop": 256, "forgetting_frames": 280,
+        "stft_sample_rate": stft_sample_rate,
     })
 
 
-def test_ipdnet_forward_shapes_and_axis_permutation():
-    model = _ipdnet()
+@pytest.mark.parametrize("stft_rate,frames,steps", [
+    (16000, 20, 2), (48000, 62, 6),
+])
+def test_ipdnet_forward_shapes_and_axis_permutation(stft_rate, frames, steps):
+    model = _ipdnet(stft_rate)
     wav = torch.randn(2, 16000, 3)
     captured = {}
     handle = model.backbone.conv.register_forward_hook(
@@ -37,8 +42,8 @@ def test_ipdnet_forward_shapes_and_axis_permutation():
     finally:
         handle.remove()
 
-    assert out["stft_frames"] == 20
-    assert tuple(out["frame_ipd"].shape) == (2, 2, 512, 2, 3)
+    assert out["stft_frames"] == frames
+    assert tuple(out["frame_ipd"].shape) == (2, steps, 512, 2, 3)
     assert tuple(out["ipd"].shape) == (2, 512, 2, 3)
 
     conv = captured["conv"]                                  # (B,12,F,T)
@@ -50,8 +55,9 @@ def test_ipdnet_forward_shapes_and_axis_permutation():
     assert torch.allclose(reconstructed, conv)
 
 
-def test_ipdnet_training_loss_and_predict():
-    model = _ipdnet()
+@pytest.mark.parametrize("stft_rate", [16000, 48000])
+def test_ipdnet_training_loss_and_predict(stft_rate):
+    model = _ipdnet(stft_rate)
     wav = torch.randn(2, 16000, 3)
     targets = [
         np.array([[20.0, 90.0], [150.0, 80.0]]),
@@ -66,14 +72,17 @@ def test_ipdnet_training_loss_and_predict():
     assert all(len(row) <= 3 for row in detections)
 
 
-def test_ipdnet_checkpoint_roundtrip(tmp_path):
-    model = _ipdnet()
+@pytest.mark.parametrize("stft_rate", [16000, 48000])
+def test_ipdnet_checkpoint_roundtrip(tmp_path, stft_rate):
+    model = _ipdnet(stft_rate)
     wav = torch.randn(1, 16000, 3)
     before = predict_native(model, wav, device="cpu")
 
     path = tmp_path / "checkpoint.pth"
     save_checkpoint(path, model)
     reloaded = load_model(str(path), device="cpu")
+    assert reloaded.config["stft_sample_rate"] == stft_rate
+    assert np.array_equal(reloaded.tracks.freqs_hz, model.frontend.freqs_hz)
     after = predict_native(reloaded, wav, device="cpu")
     assert torch.allclose(before["ipd"], after["ipd"], atol=1e-6)
     assert torch.allclose(before["frame_ipd"], after["frame_ipd"], atol=1e-6)
@@ -105,35 +114,72 @@ def test_ipdnet_candidate_cache():
     assert cache["template_ms_per_frame"] >= 0.0
 
 
-def test_ipdnet2_small_builds_and_reloads_on_cpu():
+@pytest.mark.parametrize("stft_rate", [16000, 48000])
+def test_ipdnet2_small_builds_and_reloads_on_cpu(tmp_path, stft_rate):
     pytest.importorskip("mamba_ssm")
     model = build_model("ipdnet2_small", {
-        "mic_positions": MIC, "n_az": 37,
+        "mic_positions": MIC, "n_az": 37, "stft_sample_rate": stft_rate,
     })
     assert model.model_name == "ipdnet2_small"
     assert model.config["score_kind"] == "neg_mse"
     assert model.config["pool_factor"] == 5
     assert model.config["hop"] == 320
+    assert np.array_equal(model.tracks.freqs_hz, model.frontend.freqs_hz)
+    assert model.tracks.freqs_hz[-1] == stft_rate / 2
+
+    path = tmp_path / "checkpoint.pth"
+    save_checkpoint(path, model)
+    reloaded = load_model(str(path), device="cpu")
+    assert reloaded.config == model.config
+    assert np.array_equal(reloaded.tracks.freqs_hz, model.frontend.freqs_hz)
+    assert torch.equal(reloaded.tracks.templates, model.tracks.templates)
+    assert torch.equal(reloaded.tracks.empty, model.tracks.empty)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="Mamba needs CUDA")
-def test_ipdnet2_small_forward_shapes():
+@pytest.mark.parametrize("stft_rate,frames,steps", [
+    (16000, 17, 4), (48000, 50, 10),
+])
+def test_ipdnet2_small_forward_shapes(tmp_path, stft_rate, frames, steps):
     pytest.importorskip("mamba_ssm")
     model = build_model("ipdnet2_small", {
-        "mic_positions": MIC, "n_az": 37,
+        "mic_positions": MIC, "n_az": 37, "stft_sample_rate": stft_rate,
     }).cuda()
     wav = torch.randn(1, 16000, 3, device="cuda")
     out = model(wav)
-    assert out["stft_frames"] == 17
-    assert tuple(out["frame_ipd"].shape) == (1, 4, 512, 2, 3)
+    assert out["stft_frames"] == frames
+    assert tuple(out["frame_ipd"].shape) == (1, steps, 512, 2, 3)
     assert tuple(out["ipd"].shape) == (1, 512, 2, 3)
     loss = model.training_loss(wav, [np.array([[20.0, 90.0]])])
     assert torch.isfinite(loss)
+    loss.backward()
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters()
+               if p.grad is not None)
 
     scores, azimuth, elevation = model.tracks.decode_candidates(
         out["ipd"], score_kind="neg_mse")
     assert scores.shape == (1, 3)
     assert np.allclose(elevation, 90.0)
+
+    before = predict_native(model, wav, device="cuda")
+    path = tmp_path / "checkpoint.pth"
+    save_checkpoint(path, model)
+    reloaded = load_model(str(path), device="cuda")
+    after = predict_native(reloaded, wav, device="cuda")
+    assert reloaded.config["stft_sample_rate"] == stft_rate
+    assert np.array_equal(reloaded.tracks.freqs_hz, model.frontend.freqs_hz)
+    assert torch.allclose(before["ipd"], after["ipd"], atol=1e-6)
+
+
+@pytest.mark.parametrize("name", ["ipdnet", "ipdnet2_small"])
+def test_native_48khz_recipe_only_changes_internal_sample_rate(name):
+    configs = Path(__file__).resolve().parents[1] / "integrations/locata/configs"
+    original = load_toml(str(configs / (name + "_dicit.toml")))
+    native = load_toml(str(configs / (name + "_dicit_48k.toml")))
+    assert original["model"]["stft_sample_rate"] == 16000
+    assert native["model"]["stft_sample_rate"] == 48000
+    native["model"]["stft_sample_rate"] = 16000
+    assert native == original
 
 
 def test_ipdnet2_freq_inverse_matches_the_authors_loop():

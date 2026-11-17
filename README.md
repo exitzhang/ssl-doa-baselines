@@ -36,6 +36,44 @@ IPDnet 用 hop 256（20 个 STFT 帧、2 个池化步），IPDnet2-Small 用 hop
 IPDnet2-Small 按负模板 MSE 打分（因此同样适用 `score >= threshold` 的扫描；
 `-0.4` 表示 `MSE <= 0.4`）。
 
+### IPDnet / IPDnet2 直接使用 48 kHz
+
+新增的 `integrations/locata/configs/ipdnet_dicit_48k.toml` 和
+`ipdnet2_small_dicit_48k.toml` 将 `input_sample_rate`、`stft_sample_rate`
+均设为 48000。同采样率时前端使用 `Identity`，直接对输入波形做 STFT。
+原来的两份配置继续使用 48 -> 16 kHz 重采样，模型默认值不变。
+
+| 前端参数（每段 16000 个采样点） | IPDnet 48 kHz | IPDnet2-Small 48 kHz |
+|---|---:|---:|
+| Hann 窗长 / FFT 点数 | 512 / 512 | 512 / 512 |
+| 窗长 | 10.67 ms | 10.67 ms |
+| hop | 256（5.33 ms） | 320（6.67 ms） |
+| 去 DC 后的频点 | 256，93.75–24000 Hz | 256，93.75–24000 Hz |
+| STFT 帧数 / 池化后时间步 | 62 / 6 | 50 / 10 |
+
+除内部采样率外，新旧配置的训练、模型和解码参数相同。DP-IPD 目标、Bessel
+无源模板和解码模板均从实际 STFT 频率轴构建。前端继续使用 `center=False`、
+右侧补零和 FP32 forgetting norm；主干结构和输出维度不变。
+
+这是独立的全正频段实验：频段扩展到 24 kHz，窗长、帧移和归一化平滑帧数
+对应的物理时间也改变；并非只省去一次重采样，也不等同于 TF-Mamba 的
+100–8000 Hz 输入频段。时间序列更长，不能据此预期训练一定提速。
+这些配置尚未训练，没有精度或速度结果。
+
+使用新配置时，重新训练到独立目录并在验证集重新锁定阈值，例如：
+
+```bash
+python integrations/locata/train_then_eval.py \
+  --locata-root /path/to/LOCATA \
+  --config integrations/locata/configs/ipdnet_dicit_48k.toml \
+  --data-config integrations/locata/configs/data_local.toml \
+  --output runs/ipdnet_48k_s42 --seed 42 --device-index 0
+```
+
+IPDnet2 对应使用 `ipdnet2_small_dicit_48k.toml` 和独立的
+`runs/ipdnet2_small_48k_s42` 目录。旧 checkpoint 和验证阈值归属原来的前端实验，
+保留用于原配置评估。
+
 ## 包 API
 
 ```python
