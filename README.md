@@ -74,6 +74,44 @@ IPDnet2 对应使用 `ipdnet2_small_dicit_48k.toml` 和独立的
 `runs/ipdnet2_small_48k_s42` 目录。旧 checkpoint 和验证阈值归属原来的前端实验，
 保留用于原配置评估。
 
+### TF-Mamba 使用 16 kHz
+
+`integrations/locata/configs/tf_mamba_dicit_16k.toml` 以原始
+`tf_mamba_dicit.toml`（48 kHz、FFT 1536）为对照，在模型内用 torchaudio
+对所有通道应用同一抗混叠滤波器，将 48 kHz 波形重采样到 16 kHz。
+`input_sample_rate` 表示外部波形采样率，`sample_rate` 表示 STFT 采样率；
+省略前者时默认为后者，原有配置及 checkpoint 继续直接使用 48 kHz。
+
+| 参数 | 原始 48 kHz | 新增 16 kHz |
+|---|---:|---:|
+| 外部片段采样数 / 时长 | 16000 / 约 0.333 秒 | 16000 / 约 0.333 秒 |
+| STFT 前采样数 | 16000 | 5334 |
+| Hann 窗长 / FFT 点数 | 1536 / 1536 | 512 / 512 |
+| 窗长 / 帧移 | 32 ms / 10 ms | 32 ms / 10 ms |
+| hop 采样数 | 480 | 160 |
+| 频率间隔 / 实际保留频点 | 31.25 Hz / 253 | 31.25 Hz / 253 |
+| 实际频率范围 / 时间帧数 | 125–8000 Hz / 34 | 125–8000 Hz / 34 |
+
+`target_num_samples=16000` 仍是重采样前的输入点数，避免将片段扩展到 1 秒。
+两份配置的主干、训练预算、batch size 8、FP32、seed 42、标签、噪声和解码
+扫描完全一致。`tf_mamba_dicit_512.toml` 则是另一套 48 kHz、10.67 ms 窗长的
+实验，不作为此次保持窗长的对照。
+
+保持物理网格不代表输入特征完全相同：重采样滤波会影响接近 8 kHz 的信号及
+片段边界，未归一化的 FFT 实虚部幅度也会随窗点数改变。此配方需从随机初始化
+重新训练、在验证集重新锁定阈值；相同的主干输入尺寸也不保证训练明显提速。
+尚无此配方的正式训练或 DICIT 结果。
+
+在 GPU 可用的环境中使用独立输出目录：
+
+```bash
+python integrations/locata/train_then_eval.py \
+  --locata-root /path/to/LOCATA \
+  --config integrations/locata/configs/tf_mamba_dicit_16k.toml \
+  --data-config integrations/locata/configs/data_local.toml \
+  --output runs/tf_mamba_16k_s42 --seed 42 --device-index 0
+```
+
 ## 包 API
 
 ```python

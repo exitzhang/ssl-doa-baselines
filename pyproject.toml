@@ -19,7 +19,7 @@ dependencies = [
 
 [project.optional-dependencies]
 torch = ["torch>=2.0"]
-tf-mamba = ["torch>=2.0", "mamba-ssm==2.1.0"]
+tf-mamba = ["torch>=2.0", "torchaudio>=2.0", "mamba-ssm==2.1.0"]
 icocnn = ["torch>=2.0", "einops>=0.6"]
 srp-dnn = ["torch>=2.0"]
 ipdnet = ["torch>=2.0", "torchaudio>=2.0"]
