@@ -238,8 +238,11 @@ def cmd_train(args) -> int:
             out_dir=str(out_dir), seed=seed,
             log_dir=str(out_dir / "tensorboard"),
             log_path=str(out_dir / "train.log"),
+            resume_from=args.resume,
         )
     else:
+        if args.resume:
+            raise SystemExit("[train] --resume is only supported for tf_mamba")
         ckpt = adapter.train_native(model, data_cfg, train_cfg,
                                     out_dir=str(out_dir), seed=seed, device=device)
 
@@ -687,6 +690,8 @@ def build_parser() -> argparse.ArgumentParser:
     t = sub.add_parser("train")
     t.add_argument("--epochs", type=int, default=None)
     t.add_argument("--max-train-batches", type=int, default=None)
+    t.add_argument("--resume", default=None, metavar="CKPT",
+                   help="continue a tf_mamba run from last.pth (epoch-level)")
     t.set_defaults(func=cmd_train)
 
     e = sub.add_parser("eval")

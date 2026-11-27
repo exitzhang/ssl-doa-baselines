@@ -532,10 +532,34 @@ def _optimizer_and_scheduler(model, train_cfg: Dict[str, Any], epochs: int):
 
 
 def train_tf_mamba(model, data_cfg, train_cfg, *, device_index: int,
-                   out_dir: str, seed: int, log_dir: str, log_path: str) -> str:
-    """Train with LOCATA's ``Trainer``; returns the exported checkpoint path."""
+                   out_dir: str, seed: int, log_dir: str, log_path: str,
+                   resume_from: Optional[str] = None) -> str:
+    """Train with LOCATA's ``Trainer``; returns the exported checkpoint path.
+
+    ``resume_from`` continues an interrupted run.  LOCATA's ``last.pth`` stores
+    the model, optimizer, scheduler, AMP scaler and early-stopping state, so we
+    hand it back to ``Trainer.load_checkpoint`` and skip the epochs that were
+    already saved.  ``train_cfg["epochs"]`` stays the *total* budget: the
+    Trainer receives only the remaining epochs, while the cosine scheduler keeps
+    the original horizon recorded in the checkpoint.
+    """
     sym = locata_symbols()
-    epochs = int(train_cfg.get("epochs", 200))
+    total_epochs = int(train_cfg.get("epochs", 200))
+    epochs = total_epochs
+    resume_epoch = 0
+    if resume_from:
+        ckpt = torch.load(resume_from, map_location="cpu", weights_only=False)
+        done_epoch = int(ckpt.get("epoch", -1))
+        resume_epoch = done_epoch + 1
+        total_epochs = int(ckpt.get("total_epochs", total_epochs))
+        epochs = total_epochs - resume_epoch
+        if epochs <= 0:
+            raise SystemExit(
+                f"[train_tf_mamba] {resume_from} already holds epoch {done_epoch}; "
+                f"nothing left of the {total_epochs}-epoch budget")
+        print(f"[train_tf_mamba] resuming from {resume_from}: "
+              f"epochs {resume_epoch}..{total_epochs - 1} "
+              f"({epochs} remaining of {total_epochs})")
     batch_size = int(train_cfg.get("batch_size", 16))
     workers = int(train_cfg.get("num_workers", 8))
 
@@ -549,7 +573,7 @@ def train_tf_mamba(model, data_cfg, train_cfg, *, device_index: int,
     val_loader = build_loader(val_ds, batch_size=batch_size, num_workers=workers,
                               shuffle=False, collate=False)
 
-    optimizer, scheduler = _optimizer_and_scheduler(model, train_cfg, epochs)
+    optimizer, scheduler = _optimizer_and_scheduler(model, train_cfg, total_epochs)
     trainer = sym["Trainer"](
         model=model,
         train_dataloader=train_loader,
@@ -569,6 +593,11 @@ def train_tf_mamba(model, data_cfg, train_cfg, *, device_index: int,
         use_amp=bool(train_cfg.get("amp", True)),
         seed=seed,
     )
+    if resume_from:
+        trainer.load_checkpoint(resume_from)
+        # load_checkpoint restores the *last completed* epoch; continue with the
+        # next one rather than training that epoch a second time.
+        trainer.start_epoch = resume_epoch
     trainer.train()
     trainer.close()
 
