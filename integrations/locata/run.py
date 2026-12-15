@@ -220,6 +220,9 @@ def cmd_train(args) -> int:
     num_params = adapter.count_parameters(model)
     print(f"[train] model={model.model_name} params={num_params:,} device={device}")
     if model.model_name in _NATIVE_TRACK_MODELS:
+        input_rate = int(model.config.get("input_sample_rate", 48000))
+        if input_rate != int(data_cfg.get("sample_rate", 48000)):
+            raise ValueError("model input_sample_rate differs from data.sample_rate")
         for split in ("train", "val"):
             print(f"[train] {split} data contract: "
                   f"{adapter.check_audio_contract(data_cfg, split=split)}")
@@ -232,6 +235,12 @@ def cmd_train(args) -> int:
         data_cfg = adapter.attach_array_record(data_cfg, array_record)
         cfg["data"] = data_cfg
 
+    adapter.write_json(out_dir / "config.json", {
+        "config": _resolved_config(cfg),
+        "locata": adapter.git_state(str(locata_root)),
+        "baselines": adapter.git_state(str(REPO_ROOT)),
+        "seed": seed,
+    })
     if model.model_name == "tf_mamba":
         ckpt = adapter.train_tf_mamba(
             model, data_cfg, train_cfg, device_index=args.device_index,

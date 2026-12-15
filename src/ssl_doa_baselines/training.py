@@ -1,10 +1,4 @@
-"""Lightweight supervised loop for standalone baseline training.
-
-The LOCATA integration does not use this module: it reuses the existing
-LOCATA ``Trainer`` so that preprocessing, AMP, logging and checkpointing stay
-identical to the internal models.  This loop exists so the repository is
-usable on any manifest of ``wav + angle labels`` without LOCATA.
-"""
+"""Supervised loop for native angle-label baselines, including LOCATA ports."""
 
 import time
 from pathlib import Path
@@ -23,7 +17,8 @@ def _unpack_batch(batch):
 
 
 def _run_epoch(model, loader, device, optimizer=None, amp=False, grad_clip=1.0,
-               max_batches: Optional[int] = None) -> float:
+               max_batches: Optional[int] = None, log_fn=None, log_every=100,
+               epoch=None) -> float:
     training = optimizer is not None
     model.train(training)
     total, count = 0.0, 0
@@ -55,6 +50,9 @@ def _run_epoch(model, loader, device, optimizer=None, amp=False, grad_clip=1.0,
                 pass
         total += float(loss.detach()) * audio.shape[0]
         count += audio.shape[0]
+        if training and log_fn is not None and (step == 0 or (step + 1) % log_every == 0):
+            log_fn(f"epoch {epoch + 1} batch {step + 1}/{len(loader)} "
+                   f"train_loss={total / count:.6f}")
     return total / max(count, 1)
 
 
@@ -67,12 +65,15 @@ def fit(model: torch.nn.Module, train_loader, val_loader=None, *,
         patience: Optional[int] = None, config: Optional[Dict[str, Any]] = None,
         log_fn: Callable[[str], None] = print, max_train_batches: Optional[int] = None,
         max_val_batches: Optional[int] = None, history: Optional[List[dict]] = None,
+        log_every: int = 100,
         ) -> List[dict]:
     """Fit ``model`` whose ``training_loss(waveform, targets)`` returns a scalar.
 
     Saves ``last.pth`` and ``best.pth`` (lowest validation loss, or last epoch
     without validation) under ``save_dir``.  Returns the per-epoch history.
     """
+    if log_every < 1:
+        raise ValueError("log_every must be positive")
     device = torch.device(device)
     amp = bool(amp) and device.type == "cuda"
     model.to(device)
@@ -108,7 +109,8 @@ def fit(model: torch.nn.Module, train_loader, val_loader=None, *,
     for epoch in range(epochs):
         t0 = time.time()
         train_loss = _run_epoch(model, train_loader, device, optimizer, amp,
-                                grad_clip, max_train_batches)
+                                grad_clip, max_train_batches, log_fn,
+                                log_every, epoch)
         val_loss = None
         if val_loader is not None and (epoch % eval_every == 0 or epoch == epochs - 1):
             val_loss = _run_epoch(model, val_loader, device, None, False,

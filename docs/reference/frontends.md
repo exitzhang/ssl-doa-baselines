@@ -17,6 +17,7 @@
 
 | 配方文件 | 输入与分析关系 | 解释 |
 |---|---|---|
+| [ipdnet_h256_dicit_native16k_30k.toml](../../integrations/locata/configs/ipdnet_h256_dicit_native16k_30k.toml) | 输入与 STFT 都为 16 kHz | hidden=256，5334 点；保持 FFT512/hop256，训练30k/验证6k的独立配方 |
 | [ipdnet_dicit.toml](../../integrations/locata/configs/ipdnet_dicit.toml) | 输入 48 kHz → STFT 16 kHz | 原 DP-IPD 配方 |
 | [ipdnet2_small_dicit.toml](../../integrations/locata/configs/ipdnet2_small_dicit.toml) | 输入 48 kHz → STFT 16 kHz | 原 DP-IPD 配方 |
 | [ipdnet_dicit_48k.toml](../../integrations/locata/configs/ipdnet_dicit_48k.toml)、[ipdnet2_small_dicit_48k.toml](../../integrations/locata/configs/ipdnet2_small_dicit_48k.toml) | 输入与 STFT 都为 48 kHz | 独立全正频段设置；保留原 FFT 点数会改变物理窗长/帧移 |
