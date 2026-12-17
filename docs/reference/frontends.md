@@ -17,6 +17,9 @@
 
 | 配方文件 | 输入与分析关系 | 解释 |
 |---|---|---|
+| [ipdnet2_small_dicit_native16k_30k.toml](../../integrations/locata/configs/ipdnet2_small_dicit_native16k_30k.toml) | 输入与 STFT 都为 16 kHz | Small骨干，FFT512/hop320，5334点，负模板MSE解码 |
+| [tf_mamba_dicit_native16k_30k.toml](../../integrations/locata/configs/tf_mamba_dicit_native16k_30k.toml) | 输入与 STFT 都为 16 kHz | FFT512/hop160，32 ms窗、10 ms hop，5334点，181-bin谱 |
+| [ipdnet_h256_dicit_native16k_30k.toml](../../integrations/locata/configs/ipdnet_h256_dicit_native16k_30k.toml) | 输入与 STFT 都为 16 kHz | hidden=256，5334 点；保持 FFT512/hop256，训练30k/验证6k的独立配方 |
 | [ipdnet_dicit.toml](../../integrations/locata/configs/ipdnet_dicit.toml) | 输入 48 kHz → STFT 16 kHz | 原 DP-IPD 配方 |
 | [ipdnet2_small_dicit.toml](../../integrations/locata/configs/ipdnet2_small_dicit.toml) | 输入 48 kHz → STFT 16 kHz | 原 DP-IPD 配方 |
 | [ipdnet_dicit_48k.toml](../../integrations/locata/configs/ipdnet_dicit_48k.toml)、[ipdnet2_small_dicit_48k.toml](../../integrations/locata/configs/ipdnet2_small_dicit_48k.toml) | 输入与 STFT 都为 48 kHz | 独立全正频段设置；保留原 FFT 点数会改变物理窗长/帧移 |
@@ -35,3 +38,14 @@ DICIT 元数据按该约定处理；仿真相对水平面的仰角在适配层�
 前端导向遵守项目标签坐标系，不能不经符号检查就直接套用房间坐标。
 
 `integrations/locata/` 是唯一 LOCATA 边界。不同运行可能固定不同 LOCATA commit，应读取 `config.json` 中的身份；本机当前 LOCATA 参考不反向改变旧运行所用接口。
+
+## 原生16 kHz接入范围（2026-12-15）
+
+三份 `*_native16k_30k.toml` 配方对应原生16 kHz/5334点的30k训练、6k验证数据，
+不再先升到48 kHz。IPDnet与IPDnet2的共享DP-IPD前端、TF-Mamba前端均走Identity。
+DICIT保留48 kHz源WAV，以1/3秒读取后由LOCATA数据层重采样为16 kHz/5334点。
+
+TF-Mamba原生配方沿用 `tf_mamba_dicit_16k.toml` 的分析尺度和骨干，特征为
+`(B,6,34,253)`、频带125–8000 Hz。报告主行的48 kHz/FFT512/hop480对应更短的窗和
+84个频率bin；它与新配方存在前端差异，新结果应单独标注。
+原有 `tf_mamba_dicit_16k.toml` 仍表示48 kHz输入、模型内转16 kHz。

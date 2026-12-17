@@ -34,6 +34,50 @@ python integrations/locata/train_then_eval.py \
 包装器前台串联训练、验证锁点和评测；如使用队列，同一作业槽位覆盖完整流程。没有本机队列时，按已授权任务使用独立后台作业，不凭历史队列说明自动提交旧清单。
 训练预算、batch、worker、早停和验证频次读取选中 TOML/覆盖参数，不从历史 README 状态表推断。
 
+## 原生16 kHz的IPDnet-h256配方
+
+`ipdnet_h256_dicit_native16k_30k.toml` 保留报告中 h256 模型的骨干和
+Adam 5e-4 / exponential 0.975 配方，输入及分析采样率均为16000 Hz，
+片段5334点，麦克风顺序 `[5,6,8]`。最多100 epoch，batch/workers=8/8，
+FP32，验证间隔5 epoch，patience=6次验证；现有循环从第1 epoch开始验证。
+机器路径仍由独立 data-config 提供，训练与验证数据根目录均使用 `split=all`。
+
+此配方需要支持数据层重采样和当前评测公共接口的LOCATA版本；
+2026-12-15已核对 `c9bdb8e` 的数据读取及评分边界。适配器仍支持旧评测接口。
+DICIT原始WAV按48 kHz/16000点检查，按1/3秒读取后重采样为16 kHz/5334点，
+不先裁成5334个原始采样点。旧48 kHz配方保持原来的读取路径。
+
+验证加噪以 `val_noise_seed + 样本索引` 固定 NumPy、Python 和噪声增强器的随机状态，
+读取后恢复原状态；不随batch、worker分配或访问顺序变化。
+训练仍使用在线增强和5–30 dB混合噪声。`config.json` 在优化前保存生效配置和源码身份；
+`train.log` 记录首个及每100个batch的累计损失，便于核实启动和后续进度。
+
+## IPDnet2-Small与TF-Mamba原生16 kHz配方
+
+配方分别为 `ipdnet2_small_dicit_native16k_30k.toml` 和
+`tf_mamba_dicit_native16k_30k.toml`；数据路径模板为
+[data_native16k_30k.example.toml](../../integrations/locata/configs/data_native16k_30k.example.toml)。
+沿用上述IPDnet的5334点、三麦顺序、固定验证噪声及DICIT数据层重采样方式。
+训练和评测都核对模型输入采样率与数据配置，防止16 kHz波形送入48 kHz前端。
+
+| 项目 | IPDnet2-Small | TF-Mamba |
+|---|---|---|
+| 分析前端 | 16 kHz，FFT512/hop320 | 16 kHz，FFT512/hop160 |
+| 骨干 | hidden96，8层，mamba(16,4) | d_model64，5块，expand=[2,2,4,4,8] |
+| 训练目标 | 片段DP-IPD PIT | LOCATA mse_kl_loss，热图sigma=3 |
+| 解码 | 负模板MSE，原14档阈值 | 峰值ratio，原13档阈值 |
+| 优化器 | AdamW 5e-4，wd0.01，exponential0.975 | AdamW 1e-4，wd0.01，cosine最低1e-6 |
+
+两者均为seed42、最多100 epoch、batch/workers=8/8、FP32、eval_every=5、patience=6。
+IPDnet2从第1 epoch开始每5轮验证，TF-Mamba使用LOCATA Trainer在第5/10/…轮验证；
+保留各自训练循环的验证时机，不将其描述为完全相同的checkpoint候选集合。
+
+验证层级：2026-12-15在RTX3090上，两个完整模型均用真实训练/验证数据完成
+batch2、2个训练batch及2个验证batch，检查了有限梯度、权重更新、checkpoint恢复、
+共享验证波形，以及各4帧验证/DICIT的全部阈值扫描。
+这是适配检查，不是100 epoch正式训练或精度报告。正式batch8的显存与训练时长
+需按启动时资源核实；适配检查的共享GPU耗时不作为速度结论。
+
 ## 中间与最终产物
 
 | 产物 | 含义 |

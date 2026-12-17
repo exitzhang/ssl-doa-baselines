@@ -1,7 +1,8 @@
 # Copy to data_local.toml and point at your datasets / geometry source.
 # TF-Mamba, IcoCNN, SRP-DNN, IPDnet and IPDnet2-Small all use these roots and
-# the `mic_positions_source` geometry.  The IPDnet models read the same 48 kHz /
-# 16,000-sample clips and resample to 16 kHz internally.
+# the `mic_positions_source` geometry. Original recipes read 48 kHz / 16,000
+# samples; *_native16k_30k.toml recipes instead read 16 kHz / 5,334 samples.
+# Use data_native16k_30k.example.toml for the new native-rate datasets.
 [data]
 train_root = "/path/to/train_clean100_edge10"
 val_root = "/path/to/locata_simulated_train_maxsource3_val12000_edge10"

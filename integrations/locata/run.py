@@ -101,6 +101,16 @@ def _data_cfg(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return dict(cfg.get("data", {}))
 
 
+def _check_model_input_rate(model, data_cfg):
+    model_cfg = dict(model.config)
+    model_rate = int(model_cfg.get("input_sample_rate",
+                                  model_cfg.get("sample_rate", 48000)))
+    data_rate = int(data_cfg.get("sample_rate", 48000))
+    if model_rate != data_rate:
+        raise ValueError(
+            f"model input_sample_rate={model_rate} differs from data.sample_rate={data_rate}")
+
+
 def _train_cfg(cfg: Dict[str, Any]) -> Dict[str, Any]:
     return dict(cfg.get("train", {}))
 
@@ -219,10 +229,12 @@ def cmd_train(args) -> int:
     model = _model_from_cfg(cfg, device)
     num_params = adapter.count_parameters(model)
     print(f"[train] model={model.model_name} params={num_params:,} device={device}")
-    if model.model_name in _NATIVE_TRACK_MODELS:
+    if model.model_name in (*_NATIVE_TRACK_MODELS, "tf_mamba"):
+        _check_model_input_rate(model, data_cfg)
         for split in ("train", "val"):
             print(f"[train] {split} data contract: "
                   f"{adapter.check_audio_contract(data_cfg, split=split)}")
+    if model.model_name in _NATIVE_TRACK_MODELS:
         try:
             array_record = adapter.check_fixed_array(model, data_cfg)
         except (ValueError, FileNotFoundError) as exc:
@@ -232,6 +244,12 @@ def cmd_train(args) -> int:
         data_cfg = adapter.attach_array_record(data_cfg, array_record)
         cfg["data"] = data_cfg
 
+    adapter.write_json(out_dir / "config.json", {
+        "config": _resolved_config(cfg),
+        "locata": adapter.git_state(str(locata_root)),
+        "baselines": adapter.git_state(str(REPO_ROOT)),
+        "seed": seed,
+    })
     if model.model_name == "tf_mamba":
         ckpt = adapter.train_tf_mamba(
             model, data_cfg, train_cfg, device_index=args.device_index,
@@ -576,9 +594,11 @@ def cmd_eval(args) -> int:
             locked = _require_dicit_lock(args, model, meta, decode_cfg)
 
     array_contract = None
-    if native_tracks:
+    if native_tracks or model.model_name == "tf_mamba":
+        _check_model_input_rate(model, _data_cfg(cfg))
         print(f"[eval] {split} data contract: "
               f"{adapter.check_audio_contract(_data_cfg(cfg), split=split)}")
+    if native_tracks:
         try:
             array_contract = adapter.check_eval_array(
                 model, meta.get("config") or {}, _data_cfg(cfg), split=split)

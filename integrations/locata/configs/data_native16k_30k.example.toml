@@ -1,0 +1,11 @@
+# Copy to an ignored data_local.toml and edit the machine-specific paths.
+# Pair with one of the three *_native16k_30k.toml model recipes.
+[data]
+train_root = "/path/to/locata_simulated_train_maxsource3_clean-100_30000_16k_vad_thr0.1_edge10"
+val_root = "/path/to/locata_simulated_val_maxsource3_test-clean_6000_16k_vad_thr0.1_edge10"
+dicit_root = "/path/to/dicit_frame_dataset_maxsource3"
+mic_positions_source = "/path/to/locata_simulated_train_maxsource3_clean-100_30000_16k_vad_thr0.1_edge10"
+diffuse_noise_dir = "/path/to/MS-SNSD-master"
+real_noise_dir = "/path/to/diffuse_noise"
+eval_batch_size = 4
+eval_num_workers = 8

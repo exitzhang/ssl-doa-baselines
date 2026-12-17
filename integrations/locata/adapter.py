@@ -277,22 +277,42 @@ def attach_array_record(data_cfg: Dict[str, Any],
 
 def ensure_locata(root: str) -> Path:
     root = Path(root).resolve()
-    required = ["engine/sweep_eval.py", "engine/trainer.py", "data/audio_dataset.py",
+    required = ["engine/trainer.py", "data/audio_dataset.py",
                 "data/factory.py", "losses/doa_losses.py"]
     missing = [p for p in required if not (root / p).is_file()]
     if missing:
         raise FileNotFoundError(
             f"Not a LOCATA checkout: {root} (missing {', '.join(missing)})"
         )
+    if not ((root / "engine/sweep_eval.py").is_file() or
+            (root / "engine/evaluation/runner.py").is_file()):
+        raise FileNotFoundError(f"Not a LOCATA checkout: {root} (missing evaluation runner)")
     if str(root) not in sys.path:
         sys.path.insert(0, str(root))
     return root
 
 
+def _evaluation_symbol(name):
+    """Resolve public scoring names for the pinned old or current LOCATA API."""
+    import engine
+    if (Path(engine.__file__).parent / "evaluation/runner.py").is_file():
+        import engine.evaluation as evaluation
+        return getattr(evaluation, "score_frames" if name == "score_decoded" else name)
+    return getattr(engine, name)
+
+
 def locata_symbols():
     from data import AudioDataset, create_locata_dataset
-    from engine import Trainer, angle_collate, run_forward_cache, eval_at_ratio, score_decoded
-    from engine.heatmap_creator import DOASpectrumHeatmapCreatorV1
+    from engine import Trainer
+    import engine
+    if (Path(engine.__file__).parent / "evaluation/runner.py").is_file():
+        from data import angle_collate, DOASpectrumHeatmapCreatorV1
+    else:
+        from engine import angle_collate
+        from engine.heatmap_creator import DOASpectrumHeatmapCreatorV1
+    run_forward_cache = _evaluation_symbol("run_forward_cache")
+    eval_at_ratio = _evaluation_symbol("eval_at_ratio")
+    score_decoded = _evaluation_symbol("score_decoded")
     from losses.doa_losses import mse_kl_loss
 
     return {
@@ -359,6 +379,42 @@ def _noise_kwargs(data_cfg: Dict[str, Any], use_val: bool) -> Dict[str, Any]:
     }
 
 
+class _FixedValidationNoise(Dataset):
+    """Use a per-sample noise seed, independent of workers and access order."""
+
+    def __init__(self, base: Dataset, seed: int):
+        self.base = base
+        self.seed = int(seed)
+
+    def __len__(self):
+        return len(self.base)
+
+    def __getitem__(self, index):
+        import random
+
+        np_state, py_state = np.random.get_state(), random.getstate()
+        noise_rng = getattr(getattr(self.base, "noise_fn", None), "rng", None)
+        noise_state = noise_rng.get_state() if noise_rng is not None else None
+        seed = (self.seed + int(index)) % (2 ** 32)
+        try:
+            np.random.seed(seed)
+            random.seed(seed)
+            if noise_rng is not None:
+                noise_rng.seed(seed)
+            return self.base[index]
+        finally:
+            np.random.set_state(np_state)
+            random.setstate(py_state)
+            if noise_rng is not None:
+                noise_rng.set_state(noise_state)
+
+
+def _validation_noise(dataset, data_cfg, use_val):
+    if use_val and data_cfg.get("val_noise_seed") is not None:
+        return _FixedValidationNoise(dataset, data_cfg["val_noise_seed"])
+    return dataset
+
+
 def build_angle_dataset(root: str, data_cfg: Dict[str, Any], *,
                         use_val: bool = False,
                         n_mics: Optional[int] = None) -> Dataset:
@@ -372,7 +428,8 @@ def build_angle_dataset(root: str, data_cfg: Dict[str, Any], *,
         normalize=True,
         **_noise_kwargs(data_cfg, use_val),
     )
-    return _ZenithDataset(base, source=data_cfg.get("label_source", "sim"))
+    return _ZenithDataset(_validation_noise(base, data_cfg, use_val),
+                          source=data_cfg.get("label_source", "sim"))
 
 
 def build_heatmap_dataset(root: str, data_cfg: Dict[str, Any], *,
@@ -384,7 +441,7 @@ def build_heatmap_dataset(root: str, data_cfg: Dict[str, Any], *,
         az_bins_1d=int(data_cfg.get("out_bins", 181)),
         sigma_pixels=float(data_cfg.get("label_sigma", 1.5)),
     )
-    return sym["AudioDataset"](
+    base = sym["AudioDataset"](
         root_dir=root,
         split="all",
         label_mode="heatmap_1d",
@@ -394,6 +451,7 @@ def build_heatmap_dataset(root: str, data_cfg: Dict[str, Any], *,
         normalize=True,
         **_noise_kwargs(data_cfg, use_val),
     )
+    return _validation_noise(base, data_cfg, use_val)
 
 
 def build_loader(dataset: Dataset, *, batch_size: int, num_workers: int,
@@ -414,7 +472,7 @@ def build_loader(dataset: Dataset, *, batch_size: int, num_workers: int,
 
 
 def check_audio_contract(data_cfg: Dict[str, Any], *, split: str) -> Dict[str, Any]:
-    """Verify the 48 kHz / 16,000-sample / 3-mic clip contract.
+    """Verify configured input rate, clip length and selected channels.
 
     Simulated splits are checked through ``dataset_meta.json``; DICIT frames
     are checked from WAV headers (all clips must share the rate and length),
@@ -424,6 +482,7 @@ def check_audio_contract(data_cfg: Dict[str, Any], *, split: str) -> Dict[str, A
     import soundfile as sf
 
     target = int(data_cfg.get("target_num_samples", 16000))
+    expected_rate = int(data_cfg.get("sample_rate", 48000))
     indices = resolve_mic_indices(data_cfg)
 
     if split in ("train", "val"):
@@ -433,8 +492,8 @@ def check_audio_contract(data_cfg: Dict[str, Any], *, split: str) -> Dict[str, A
             raise FileNotFoundError(f"{meta_path} not found")
         meta = json.loads(meta_path.read_text())
         rate = int(meta.get("fs", 0))
-        if rate != 48000:
-            raise ValueError(f"{root}: fs={rate}, expected 48000")
+        if rate != expected_rate:
+            raise ValueError(f"{root}: fs={rate}, expected {expected_rate}")
         num = int(meta.get("mic_output_num_samples",
                             meta.get("source_num_samples", target)))
         if num != target:
@@ -466,17 +525,19 @@ def check_audio_contract(data_cfg: Dict[str, Any], *, split: str) -> Dict[str, A
             rates.add(int(info.samplerate))
             lengths.add(int(info.frames))
             channels.add(int(info.channels))
-        if rates != {48000}:
+        source_rate = int(data_cfg.get("dicit_source_sample_rate", 48000))
+        source_target = int(data_cfg.get("dicit_source_num_samples", target))
+        if rates != {source_rate}:
             raise ValueError(f"{root}: WAV sample rates {sorted(rates)}")
-        if lengths != {target}:
+        if lengths != {source_target}:
             raise ValueError(
-                f"{root}: WAV lengths {sorted(lengths)}, expected {target}")
+                f"{root}: WAV lengths {sorted(lengths)}, expected {source_target}")
         if min(channels) <= max(indices):
             raise ValueError(
                 f"{root}: WAVs have {min(channels)} channels, need "
                 f"index {max(indices)}")
-        return {"root": str(root), "sample_rate": 48000,
-                "num_samples": target, "mic_indices": indices,
+        return {"root": str(root), "sample_rate": source_rate,
+                "num_samples": source_target, "mic_indices": indices,
                 "frames": len(wavs)}
 
     raise ValueError(f"Unknown split {split!r}")
@@ -486,6 +547,12 @@ def build_dicit_loader(root: str, data_cfg: Dict[str, Any], *, batch_size: int,
                        num_workers: int,
                        n_mics: Optional[int] = None) -> DataLoader:
     sym = locata_symbols()
+    output_kwargs = {}
+    if "sample_rate" in data_cfg:
+        output_kwargs = {
+            "output_sample_rate": int(data_cfg["sample_rate"]),
+            "segment_duration": float(data_cfg["segment_duration"]),
+        }
     ds = sym["create_locata_dataset"](
         root_dir=root,
         split="all",
@@ -494,6 +561,7 @@ def build_dicit_loader(root: str, data_cfg: Dict[str, Any], *, batch_size: int,
         normalize=True,
         target_num_samples=int(data_cfg.get("target_num_samples", 16000)),
         mic_indices=resolve_mic_indices(data_cfg, n_mics=n_mics),
+        **output_kwargs,
     )
     return build_loader(ds, batch_size=batch_size, num_workers=num_workers,
                         shuffle=False, collate=sym["angle_collate"])
@@ -640,6 +708,7 @@ def train_native(model, data_cfg, train_cfg, *, out_dir: str, seed: int,
             config={"model": dict(model.config, name=model.model_name),
                     "train": train_cfg, "data": data_cfg},
             log_fn=log_fn,
+            log_every=int(train_cfg.get("log_every", 100)),
             max_train_batches=(None if max_train_batches is None
                                else int(max_train_batches)),
             max_val_batches=(None if max_val_batches is None
@@ -738,7 +807,7 @@ def inference_detections(model, audios: torch.Tensor, *,
     name = model.model_name
     max_sources = int(decode_cfg.get("max_sources", 3))
     if name == "tf_mamba":
-        from engine import decode_at_ratio
+        decode_at_ratio = _evaluation_symbol("decode_at_ratio")
 
         spectrum = model(audios).detach().cpu().numpy().astype(np.float32)
         return decode_at_ratio(
@@ -825,7 +894,7 @@ def score_by_source_count(gts, pred_all, *, acc_thresholds=(5, 10, 15)) -> Dict[
         if idx.size == 0:
             out[key] = {"frames": 0}
             continue
-        from engine import score_decoded
+        score_decoded = _evaluation_symbol("score_decoded")
 
         sub_gts = [gts[i] for i in idx]
         sub_pred = [pred_all[i] for i in idx]
@@ -841,7 +910,8 @@ def eval_spectrum(model, loader, *, device: str, ratios: Sequence[float],
                   acc_thresholds=(5, 10, 15), max_sources: int = 3,
                   silence_max_thresh: float = 0.0) -> Dict[str, Any]:
     """TF-Mamba path: reuse LOCATA's forward cache and peak decoder."""
-    from engine import run_forward_cache, eval_at_ratio
+    run_forward_cache = _evaluation_symbol("run_forward_cache")
+    eval_at_ratio = _evaluation_symbol("eval_at_ratio")
 
     t0 = time.time()
     hms, gts, time_ms = run_forward_cache(model, loader, device)
@@ -870,7 +940,7 @@ def eval_spectrum(model, loader, *, device: str, ratios: Sequence[float],
 def decoded_spectrum_at_ratio(cache: Dict[str, Any], ratio: float, *,
                               max_sources: int = 3,
                               silence_max_thresh: float = 0.0):
-    from engine import decode_at_ratio
+    decode_at_ratio = _evaluation_symbol("decode_at_ratio")
 
     return decode_at_ratio(cache["hms"], ratio, max_sources=max_sources,
                            silence_max_thresh=silence_max_thresh)
@@ -978,7 +1048,7 @@ def cache_candidates(model, loader, *, device: str, max_sources: int = 3,
 def sweep_candidates(cache: Dict[str, Any], thresholds: Sequence[float], *,
                      max_sources: int = 3,
                      acc_thresholds=(5, 10, 15)) -> Dict[str, dict]:
-    from engine import score_decoded
+    score_decoded = _evaluation_symbol("score_decoded")
 
     gts, cands = cache["gts"], cache["candidates"]
     out = {}
