@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 import torch
 from scipy.special import j0
 
@@ -9,35 +10,38 @@ MIC = np.array([
     [0.00, 0.0, 1.2],
     [-0.04, 0.0, 1.2],
 ], dtype=np.float64)
-FREQS = np.arange(1, 257) * 16000.0 / 512.0
 SPEED = 340.0
 
 
-def tiny_tracks(n_az=181):
-    return TrackDPIPD(MIC, FREQS, n_az=n_az, pool_factor=12)
+def tiny_tracks(n_az=181, sample_rate=16000):
+    freqs = np.arange(1, 257) * sample_rate / 512.0
+    return TrackDPIPD(MIC, freqs, n_az=n_az, pool_factor=12)
 
 
-def test_target_axis_order_and_bessel_empty():
-    tracks = tiny_tracks()
+@pytest.mark.parametrize("sample_rate", [16000, 48000])
+def test_target_axis_order_and_bessel_empty(sample_rate):
+    tracks = tiny_tracks(sample_rate=sample_rate)
+    freqs = np.arange(1, 257) * sample_rate / 512.0
     target = tracks.target_from_angles([[0.0, 90.0]])
     assert target.shape == (512, 2, 3)
 
     # Pair (ref=0, other=1): tau = u.(p1-p0)/c, phase = -2*pi*f*tau.
     tau = (MIC[1, 0] - MIC[0, 0]) / SPEED
-    phase = -2.0 * np.pi * FREQS * tau
+    phase = -2.0 * np.pi * freqs * tau
     assert np.allclose(target[:256, 0, 0].numpy(), np.cos(phase), atol=1e-6)
     assert np.allclose(target[256:, 0, 0].numpy(), np.sin(phase), atol=1e-6)
     # Real block is first, imaginary block second.
     assert not np.allclose(target[:256, 0, 0].numpy(), target[256:, 0, 0].numpy())
 
     distance = abs(MIC[1, 0] - MIC[0, 0])
-    expected_empty = j0(2.0 * np.pi * FREQS * distance / SPEED)
+    expected_empty = j0(2.0 * np.pi * freqs * distance / SPEED)
     assert np.allclose(target[:256, 0, 1].numpy(), expected_empty, atol=1e-6)
     assert np.allclose(target[256:, 0, 1].numpy(), 0.0, atol=1e-6)
 
 
-def test_template_matches_continuous_target_at_grid_points():
-    tracks = tiny_tracks()
+@pytest.mark.parametrize("sample_rate", [16000, 48000])
+def test_template_matches_continuous_target_at_grid_points(sample_rate):
+    tracks = tiny_tracks(sample_rate=sample_rate)
     for az in (0.0, 90.0, 180.0):
         target = tracks.target_from_angles([[az, 90.0]])
         index = int(np.argmin(np.abs(tracks.az_deg - az)))

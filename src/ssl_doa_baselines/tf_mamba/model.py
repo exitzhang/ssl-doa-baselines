@@ -163,7 +163,8 @@ class TFMambaSpectrum(nn.Module):
 
     Args:
         num_mics: number of microphone channels in the input waveform.
-        sample_rate: sampling rate of the input waveform.
+        sample_rate: sampling rate used for STFT.
+        input_sample_rate: waveform rate; defaults to sample_rate (no resampling).
         n_fft / hop_length: STFT parameters (48 kHz: 1536 / 480 = 32 / 10 ms).
         freq_min / freq_max: physical analysis band in Hz.
         d_model, num_blocks, expand_factors, d_state, d_conv: backbone.
@@ -189,6 +190,7 @@ class TFMambaSpectrum(nn.Module):
         output_dim: int = 181,
         activation: str = "sigmoid",
         window_fn=torch.hann_window,
+        input_sample_rate: Optional[int] = None,
     ):
         super().__init__()
         if expand_factors is None:
@@ -198,6 +200,18 @@ class TFMambaSpectrum(nn.Module):
 
         self.num_mics = int(num_mics)
         self.sample_rate = int(sample_rate)
+        self.input_sample_rate = (self.sample_rate if input_sample_rate is None
+                                  else int(input_sample_rate))
+        if self.input_sample_rate <= 0 or self.sample_rate <= 0:
+            raise ValueError("input_sample_rate and sample_rate must be positive")
+        if self.input_sample_rate == self.sample_rate:
+            self.resampler = nn.Identity()
+        else:
+            import torchaudio
+
+            self.resampler = torchaudio.transforms.Resample(
+                self.input_sample_rate, self.sample_rate,
+                lowpass_filter_width=6, rolloff=0.99)
         self.n_fft = int(n_fft)
         self.hop_length = int(hop_length)
         self.output_dim = int(output_dim)
@@ -225,6 +239,7 @@ class TFMambaSpectrum(nn.Module):
         self.config = {
             "num_mics": self.num_mics,
             "sample_rate": self.sample_rate,
+            "input_sample_rate": self.input_sample_rate,
             "n_fft": self.n_fft,
             "hop_length": self.hop_length,
             "freq_min": self.freq_min,
@@ -249,6 +264,8 @@ class TFMambaSpectrum(nn.Module):
 
         # (B, C, T) -> batched STFT over channels
         x = x.permute(0, 2, 1).reshape(B * C, T)
+        # The same anti-aliasing filter is applied independently to every mic.
+        x = self.resampler(x)
         spec = torch.stft(
             x,
             n_fft=self.n_fft,

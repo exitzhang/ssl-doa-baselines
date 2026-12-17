@@ -1,0 +1,37 @@
+# 外部模型前端与输出契约
+
+范围：当前本仓库实现及所列配置。2026-12-01 核对 [共享 DP-IPD 前端](../../src/ssl_doa_baselines/dpipd_frontend.py)、[配置目录](../../integrations/locata/configs/) 和 [LOCATA adapter](../../integrations/locata/adapter.py)。可训练配方存在不等于已经完成训练。
+
+| 模型键 | 原生输出 | 决策形式 |
+|---|---|---|
+| tf_mamba | 方位谱 | 峰值解码 |
+| icocnn | ACCDOA 槽位 | 活动度阈值与源数限制 |
+| srp_dnn | 混合 DP-IPD | 迭代检测定位、绝对分数 |
+| ipdnet | 逐轨 DP-IPD | 投影比分数 |
+| ipdnet2_small | 逐轨 DP-IPD | 负模板 MSE |
+
+## 采样率与配方
+
+`input_sample_rate` 描述模型收到的波形；`stft_sample_rate`（DP-IPD）或 `sample_rate`（TF-Mamba）描述实际分析采样率。
+共享 DP-IPD 前端在两者相同时使用 Identity，否则使用通道共享重采样；不能只看外部数据集是 16 kHz 就认定没有往返转换。
+
+| 配方文件 | 输入与分析关系 | 解释 |
+|---|---|---|
+| [ipdnet_dicit.toml](../../integrations/locata/configs/ipdnet_dicit.toml) | 输入 48 kHz → STFT 16 kHz | 原 DP-IPD 配方 |
+| [ipdnet2_small_dicit.toml](../../integrations/locata/configs/ipdnet2_small_dicit.toml) | 输入 48 kHz → STFT 16 kHz | 原 DP-IPD 配方 |
+| [ipdnet_dicit_48k.toml](../../integrations/locata/configs/ipdnet_dicit_48k.toml)、[ipdnet2_small_dicit_48k.toml](../../integrations/locata/configs/ipdnet2_small_dicit_48k.toml) | 输入与 STFT 都为 48 kHz | 独立全正频段设置；保留原 FFT 点数会改变物理窗长/帧移 |
+| [tf_mamba_dicit.toml](../../integrations/locata/configs/tf_mamba_dicit.toml) | 输入与 STFT 都为 48 kHz | 原配方 |
+| [tf_mamba_dicit_16k.toml](../../integrations/locata/configs/tf_mamba_dicit_16k.toml) | 输入 48 kHz → STFT 16 kHz | 保持原 32 ms 窗和 10 ms 帧移的独立配方 |
+| [tf_mamba_dicit_512.toml](../../integrations/locata/configs/tf_mamba_dicit_512.toml) | 48 kHz、FFT512 | 另一项实验，不能当作保持物理窗长的对照 |
+
+所有具体窗长、hop、频带、batch、预算和扫描范围以选中 TOML 和运行生效配置为准。表格描述配置定义，不宣称其训练完成状态。
+DP-IPD 的频率轴、目标、Bessel 空轨和解码模板随实际 STFT 频率构建；IPDnet 投影比和 IPDnet2 负 MSE 阈值不能按数值直接比较。
+负 MSE 阈值 -0.4 表示 MSE≤0.4，仍统一用 `score >= threshold` 判断。
+
+## 坐标与适配边界
+
+包侧用天顶角：水平源 el=90°，`u=[sin(el)cos(az),sin(el)sin(az),cos(el)]`。
+DICIT 元数据按该约定处理；仿真相对水平面的仰角在适配层转换为 `90-el_sim`。
+前端导向遵守项目标签坐标系，不能不经符号检查就直接套用房间坐标。
+
+`integrations/locata/` 是唯一 LOCATA 边界。不同运行可能固定不同 LOCATA commit，应读取 `config.json` 中的身份；本机当前 LOCATA 参考不反向改变旧运行所用接口。

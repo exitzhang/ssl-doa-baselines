@@ -111,6 +111,12 @@ the icosahedral CNN code is AGPL-3.0.
   - the front end is shared: a 48 kHz -> 16 kHz anti-aliasing resampler,
     512-point Hann window / FFT, `center=False` with right-hand zero padding,
     and FP32 forgetting-magnitude normalisation;
+  - optional native-48-kHz recipes (`*_dicit_48k.toml`) bypass resampling
+    when input and STFT rates match. They keep the 512-point window / FFT
+    and all 256 non-DC bins (93.75--24000 Hz), with the targets, empty-track
+    values and decoding templates built from that frequency axis. These
+    recipes change the physical window/hop duration and bandwidth; they
+    are adaptations, not the authors' 16-kHz recipe;
   - activity decoding is per track: projection ratio for IPDnet, negative
     template MSE for IPDnet2 (so a shared `score >= threshold` sweep works);
   - relative imports and a clear Mamba dependency error; the per-layer shape

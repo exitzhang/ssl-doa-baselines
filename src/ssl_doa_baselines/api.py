@@ -45,7 +45,7 @@ def build_model(name: Optional[str] = None, config: Optional[Dict[str, Any]] = N
     if name == "tf_mamba":
         from .tf_mamba.model import TFMambaSpectrum
 
-        allowed = {"num_mics", "sample_rate", "n_fft", "hop_length", "freq_min",
+        allowed = {"num_mics", "sample_rate", "input_sample_rate", "n_fft", "hop_length", "freq_min",
                    "freq_max", "d_model", "num_blocks", "expand_factors", "d_state",
                    "d_conv", "output_dim", "activation"}
         return TFMambaSpectrum(**{k: v for k, v in cfg.items() if k in allowed})
