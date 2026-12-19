@@ -78,6 +78,26 @@ batch2、2个训练batch及2个验证batch，检查了有限梯度、权重更�
 这是适配检查，不是100 epoch正式训练或精度报告。正式batch8的显存与训练时长
 需按启动时资源核实；适配检查的共享GPU耗时不作为速度结论。
 
+## TF-Mamba训练步基准
+
+优化实现及单独配方见[短序列训练优化](../reference/frontends.md#tf-mamba短序列训练优化)。
+正式训练选择 `tf_mamba_dicit_16k_packed.toml`；此选择不修改旧运行的配置和权重。
+下面的有界探针比较两个后端的严格权重加载、输出、全部参数梯度及训练步耗时：
+
+```bash
+python integrations/locata/benchmark_tf_mamba.py \
+  --locata-root /path/to/pinned-LOCATA \
+  --config integrations/locata/configs/tf_mamba_dicit_16k_packed.toml \
+  --data-config /path/to/data_local.toml \
+  --checkpoint /path/to/best.pth \
+  --device cuda:0 --batch-size 8 --output /tmp/tf_mamba_benchmark.json
+```
+
+输入为同一批真实、增强后的训练波形；包含模型前端、loss、反向、梯度裁剪和优化器更新，
+不含DataLoader等待和H2D。只输出指定JSON，不保存或覆盖训练checkpoint。
+默认预热3步、计时8步，FP32；`--channels-last` 可匹配当前LOCATA Trainer的卷积内存格式。
+JSON记录计时样本、梯度误差、配置、checkpoint哈希和源码身份。
+
 ## 中间与最终产物
 
 | 产物 | 含义 |

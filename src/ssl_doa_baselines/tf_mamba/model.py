@@ -22,12 +22,22 @@ import torch.nn as nn
 class BiMamba(nn.Module):
     """Bidirectional Mamba over the sequence axis (forward + reversed, mean)."""
 
-    def __init__(self, d_model: int, d_state: int = 16, d_conv: int = 4, expand: int = 2):
+    def __init__(self, d_model: int, d_state: int = 16, d_conv: int = 4, expand: int = 2,
+                 scan_backend: str = "cuda", scan_pack_size: int = 16):
         super().__init__()
         from mamba_ssm import Mamba
 
-        self.forward_mamba = Mamba(d_model=d_model, d_state=d_state, d_conv=d_conv, expand=expand)
-        self.backward_mamba = Mamba(d_model=d_model, d_state=d_state, d_conv=d_conv, expand=expand)
+        mamba_cls = Mamba
+        options = {}
+        if scan_backend == "packed_short":
+            from .packed_scan import PackedShortMamba
+
+            mamba_cls = PackedShortMamba
+            options["scan_pack_size"] = scan_pack_size
+        self.forward_mamba = mamba_cls(d_model=d_model, d_state=d_state, d_conv=d_conv,
+                                       expand=expand, **options)
+        self.backward_mamba = mamba_cls(d_model=d_model, d_state=d_state, d_conv=d_conv,
+                                        expand=expand, **options)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out_fwd = self.forward_mamba(x)
@@ -111,9 +121,11 @@ class TemporalMambaBlock(nn.Module):
 class FrequencyMambaBlock(nn.Module):
     """Mamba along the time axis for every frequency bin."""
 
-    def __init__(self, d_model: int, expand: int = 2, d_state: int = 16, d_conv: int = 4):
+    def __init__(self, d_model: int, expand: int = 2, d_state: int = 16, d_conv: int = 4,
+                 scan_backend: str = "cuda", scan_pack_size: int = 16):
         super().__init__()
-        self.bimamba = BiMamba(d_model, d_state, d_conv, expand)
+        self.bimamba = BiMamba(d_model, d_state, d_conv, expand,
+                              scan_backend=scan_backend, scan_pack_size=scan_pack_size)
         self.norm = nn.LayerNorm(d_model)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -128,10 +140,12 @@ class FrequencyMambaBlock(nn.Module):
 class TFMambaBlock(nn.Module):
     """One block = temporal (frequency-axis) Mamba then frequency (time-axis) Mamba."""
 
-    def __init__(self, d_model: int, expand: int = 2, d_state: int = 16, d_conv: int = 4):
+    def __init__(self, d_model: int, expand: int = 2, d_state: int = 16, d_conv: int = 4,
+                 scan_backend: str = "cuda", scan_pack_size: int = 16):
         super().__init__()
         self.temporal_mamba = TemporalMambaBlock(d_model, expand, d_state, d_conv)
-        self.frequency_mamba = FrequencyMambaBlock(d_model, expand, d_state, d_conv)
+        self.frequency_mamba = FrequencyMambaBlock(
+            d_model, expand, d_state, d_conv, scan_backend, scan_pack_size)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.frequency_mamba(self.temporal_mamba(x))
@@ -170,6 +184,8 @@ class TFMambaSpectrum(nn.Module):
         d_model, num_blocks, expand_factors, d_state, d_conv: backbone.
         output_dim: number of azimuth spectrum points (Q).
         activation: output activation before the LOCATA heatmap loss.
+        scan_backend: "cuda" (original) or "packed_short" (FP32 short-axis training).
+        scan_pack_size: independent short sequences per packed scan (default 16).
     """
 
     model_name = "tf_mamba"
@@ -191,12 +207,21 @@ class TFMambaSpectrum(nn.Module):
         activation: str = "sigmoid",
         window_fn=torch.hann_window,
         input_sample_rate: Optional[int] = None,
+        scan_backend: str = "cuda",
+        scan_pack_size: int = 16,
     ):
         super().__init__()
         if expand_factors is None:
             expand_factors = [2, 2, 4, 4, 8]
         if len(expand_factors) != num_blocks:
             raise ValueError("expand_factors length must equal num_blocks")
+        if scan_backend not in {"cuda", "packed_short"}:
+            raise ValueError(f"Unsupported scan_backend: {scan_backend}")
+        if (isinstance(scan_pack_size, bool) or not isinstance(scan_pack_size, int)
+                or not 2 <= scan_pack_size <= 32):
+            raise ValueError("scan_pack_size must be an integer between 2 and 32")
+        self.scan_backend = scan_backend
+        self.scan_pack_size = scan_pack_size
 
         self.num_mics = int(num_mics)
         self.sample_rate = int(sample_rate)
@@ -232,7 +257,8 @@ class TFMambaSpectrum(nn.Module):
         self.register_buffer("window", window_fn(self.n_fft))
         self.encoder = FeatureEncoder(2 * self.num_mics, d_model)
         self.blocks = nn.ModuleList(
-            [TFMambaBlock(d_model, expand=exp, d_state=d_state, d_conv=d_conv)
+            [TFMambaBlock(d_model, expand=exp, d_state=d_state, d_conv=d_conv,
+                          scan_backend=scan_backend, scan_pack_size=scan_pack_size)
              for exp in expand_factors]
         )
         self.decoder = OutputDecoder(d_model, output_dim, activation=activation)
@@ -251,6 +277,8 @@ class TFMambaSpectrum(nn.Module):
             "d_conv": d_conv,
             "output_dim": self.output_dim,
             "activation": activation,
+            "scan_backend": scan_backend,
+            "scan_pack_size": scan_pack_size,
         }
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:

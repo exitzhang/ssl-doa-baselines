@@ -47,7 +47,7 @@ def build_model(name: Optional[str] = None, config: Optional[Dict[str, Any]] = N
 
         allowed = {"num_mics", "sample_rate", "input_sample_rate", "n_fft", "hop_length", "freq_min",
                    "freq_max", "d_model", "num_blocks", "expand_factors", "d_state",
-                   "d_conv", "output_dim", "activation"}
+                   "d_conv", "output_dim", "activation", "scan_backend", "scan_pack_size"}
         return TFMambaSpectrum(**{k: v for k, v in cfg.items() if k in allowed})
 
     if name == "icocnn":

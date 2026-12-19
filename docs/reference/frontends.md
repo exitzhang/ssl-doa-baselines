@@ -49,3 +49,22 @@ TF-Mamba原生配方沿用 `tf_mamba_dicit_16k.toml` 的分析尺度和骨干，
 `(B,6,34,253)`、频带125–8000 Hz。报告主行的48 kHz/FFT512/hop480对应更短的窗和
 84个频率bin；它与新配方存在前端差异，新结果应单独标注。
 原有 `tf_mamba_dicit_16k.toml` 仍表示48 kHz输入、模型内转16 kHz。
+
+## TF-Mamba短序列训练优化
+
+`[model].scan_backend="packed_short"`、`scan_pack_size=16` 启用时间轴短序列打包。
+独立配方为 [tf_mamba_dicit_16k_packed.toml](../../integrations/locata/configs/tf_mamba_dicit_16k_packed.toml)，
+其余前端、数据、优化器及预算与 `tf_mamba_dicit_16k.toml` 相同；原配方保持不变。
+默认后端 `cuda` 保留原实现。
+
+打包仅用于CUDA、FP32、有梯度的训练调用，且时间序列长度不超过64；
+频率轴、eval/no_grad、AMP及增量推理沿用原Mamba路径。
+每条序列后插入FP32状态复位token，防止跨序列传播；复位条件不成立时回退普通scan。
+前端网格、参数数量、state_dict键及张量形状保持不变，新checkpoint额外保存后端配置。
+旧checkpoint缺少配置时仍按原后端加载，可将其state_dict严格加载到选择新后端的模型。
+
+2026-12-19正式实现用RTX3090、真实batch8、已保存best权重及channels_last复测：
+459.7→358.2ms/训练步（1.28×），峰值allocated显存6.81→9.07GiB；
+输出最大绝对差1.2e-7、整体参数梯度相对L2误差1.7e-5。
+这是固定真实batch上的短程测量，不是完整训练或精度结论。
+复测入口和计时边界见[运行指南](../guides/locata.md#tf-mamba训练步基准)。

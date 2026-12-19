@@ -100,3 +100,36 @@ def test_16khz_recipe_preserves_training_and_data_protocol():
     expected = dict(original["model"], input_sample_rate=48000,
                     sample_rate=16000, n_fft=512, hop_length=160)
     assert new["model"] == expected
+
+
+def test_packed_recipe_only_changes_scan_backend():
+    root = Path(__file__).resolve().parents[1] / "integrations/locata/configs"
+    original = load_toml(root / "tf_mamba_dicit_16k.toml")
+    packed = load_toml(root / "tf_mamba_dicit_16k_packed.toml")
+    for section in ("run", "train", "data", "decode"):
+        assert packed[section] == original[section]
+    assert packed["model"] == dict(original["model"], scan_backend="packed_short",
+                                    scan_pack_size=16)
+
+
+@pytest.mark.parametrize("options", [
+    {"scan_backend": "unknown"}, {"scan_pack_size": 0},
+    {"scan_pack_size": 1.5}, {"scan_pack_size": True},
+])
+def test_invalid_scan_options_are_rejected(options):
+    with pytest.raises(ValueError):
+        _model(**options)
+
+
+def test_scan_config_roundtrip_and_legacy_defaults(tmp_path):
+    packed = _model(scan_backend="packed_short", scan_pack_size=8)
+    path = tmp_path / "packed.pth"
+    save_checkpoint(path, packed)
+    loaded = load_model(path)
+    assert loaded.scan_backend == "packed_short"
+    assert loaded.scan_pack_size == 8
+    legacy = _model()
+    legacy.config.pop("scan_backend")
+    legacy.config.pop("scan_pack_size")
+    save_checkpoint(tmp_path / "legacy.pth", legacy)
+    assert load_model(tmp_path / "legacy.pth").scan_backend == "cuda"
