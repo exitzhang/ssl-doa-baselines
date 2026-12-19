@@ -34,6 +34,20 @@ python integrations/locata/train_then_eval.py \
 包装器前台串联训练、验证锁点和评测；如使用队列，同一作业槽位覆盖完整流程。没有本机队列时，按已授权任务使用独立后台作业，不凭历史队列说明自动提交旧清单。
 训练预算、batch、worker、早停和验证频次读取选中 TOML/覆盖参数，不从历史 README 状态表推断。
 
+## 数据目录整理后的配置
+
+2026-12-19 起，本机已完成的 30000/6000 原生 16 kHz 配方位于
+`mssl_data/zhangchaoqin/sim/dicit/16k/az10-170-v1/{train,val}`。
+`data_native16k_30k.example.toml` 使用这个分层结构；复制模板后仍需填写本机根路径。
+
+最新全角度 90000/10000 数据按用户要求保持原位置；正在使用的旧 48 kHz
+train/val、DICIT 主帧集和噪声目录也暂未移动。`data_local.example.toml`
+中的对应入口继续按现位置填写，不随目录整理切换数据配方。
+
+已迁移的数据没有旧路径兼容软链，实际位置及暂缓项以数据目录下
+`zhangchaoqin/catalog.csv` 与 `migrations/20261219/paths.csv` 为准。
+历史运行的 TOML、日志、快照保持原内容，重新执行时显式映射旧路径。
+
 ## 原生16 kHz的IPDnet-h256配方
 
 `ipdnet_h256_dicit_native16k_30k.toml` 保留报告中 h256 模型的骨干和
