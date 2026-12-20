@@ -29,10 +29,10 @@ class BiMamba(nn.Module):
 
         mamba_cls = Mamba
         options = {}
-        if scan_backend == "packed_short":
-            from .packed_scan import PackedShortMamba
+        if scan_backend in {"packed_short", "aligned_short"}:
+            from .packed_scan import AlignedShortMamba, PackedShortMamba
 
-            mamba_cls = PackedShortMamba
+            mamba_cls = AlignedShortMamba if scan_backend == "aligned_short" else PackedShortMamba
             options["scan_pack_size"] = scan_pack_size
         self.forward_mamba = mamba_cls(d_model=d_model, d_state=d_state, d_conv=d_conv,
                                        expand=expand, **options)
@@ -184,7 +184,7 @@ class TFMambaSpectrum(nn.Module):
         d_model, num_blocks, expand_factors, d_state, d_conv: backbone.
         output_dim: number of azimuth spectrum points (Q).
         activation: output activation before the LOCATA heatmap loss.
-        scan_backend: "cuda" (original) or "packed_short" (FP32 short-axis training).
+        scan_backend: "cuda", "packed_short" (FP32) or "aligned_short" (FP32/AMP).
         scan_pack_size: independent short sequences per packed scan (default 16).
     """
 
@@ -215,7 +215,7 @@ class TFMambaSpectrum(nn.Module):
             expand_factors = [2, 2, 4, 4, 8]
         if len(expand_factors) != num_blocks:
             raise ValueError("expand_factors length must equal num_blocks")
-        if scan_backend not in {"cuda", "packed_short"}:
+        if scan_backend not in {"cuda", "packed_short", "aligned_short"}:
             raise ValueError(f"Unsupported scan_backend: {scan_backend}")
         if (isinstance(scan_pack_size, bool) or not isinstance(scan_pack_size, int)
                 or not 2 <= scan_pack_size <= 32):

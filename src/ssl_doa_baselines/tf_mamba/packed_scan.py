@@ -104,3 +104,64 @@ class PackedShortMamba(Mamba):
             self.dt_proj.bias.float(), pack_size=self.scan_pack_size,
         )
         return self.out_proj(y.transpose(1, 2))
+
+
+class AlignedShortMamba(Mamba):
+    """Training-only, channel-contiguous convolution and aligned scan groups."""
+
+    def __init__(self, *args, scan_pack_size=7, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.scan_pack_size = scan_pack_size
+
+    def forward(self, hidden_states, inference_params=None):
+        if (not self.training or not torch.is_grad_enabled()
+                or inference_params is not None or not hidden_states.is_cuda
+                or self.in_proj.weight.dtype != torch.float32
+                or self.d_inner % 8 or causal_conv1d_fn is None
+                or not 1 <= hidden_states.shape[1] <= 64
+                or hidden_states.shape[0] <= 1):
+            return super().forward(hidden_states, inference_params=inference_params)
+
+        batch, length, _ = hidden_states.shape
+        # Leave at least one reset position and align each row to four tokens.
+        # 34 -> 36, so seven rows fit the <=256-token CUDA scan specialization.
+        width = (length // 4 + 1) * 4
+        group = min(self.scan_pack_size, 256 // width, batch)
+        padding = (-batch) % group
+        groups = (batch + padding) // group
+        span = group * width
+
+        A = -self.A_log.float().exp()
+        bias = self.dt_proj.bias.float()
+        # A single raw delta must reset every channel after bias addition
+        # and rounding to the actual scan dtype. Fall back on overflow.
+        a_max = A.detach().amax()
+        bias_max = bias.detach().abs().amax()
+        raw = (-160.0 / a_max + 2 * bias_max).clamp_min(160.0)
+        dtype = (torch.get_autocast_gpu_dtype() if torch.is_autocast_enabled()
+                 else hidden_states.dtype)
+        reset = raw.to(dtype)
+        if not bool(torch.isfinite(A).all() & torch.isfinite(reset)
+                    & (a_max < 0) & ((reset.float() - bias_max) * a_max <= -128)):
+            return super().forward(hidden_states)
+
+        # Pad the narrow input once. Convolution still sees separate rows.
+        h = F.pad(hidden_states, (0, 0, 0, width - length, 0, padding))
+        x, z = self.in_proj(h).chunk(2, dim=-1)
+        x = causal_conv1d_fn(x.transpose(1, 2), self.conv1d.weight.squeeze(1),
+                            self.conv1d.bias, activation=self.activation).transpose(1, 2)
+        # Causal history and conv bias can make padded outputs nonzero.
+        x[:, length:] = 0
+        projected = self.x_proj(x.reshape(-1, self.d_inner))
+        dt, B, C = projected.split([self.dt_rank, self.d_state, self.d_state], dim=-1)
+        delta = (self.dt_proj.weight @ dt.t()).view(self.d_inner, batch + padding, width)
+        delta[:, :, length:] = reset
+        delta = delta.view(self.d_inner, groups, span).transpose(0, 1)
+
+        def pack(tensor):
+            return tensor.reshape(groups, span, -1).transpose(1, 2).contiguous()
+
+        y = selective_scan_fn(pack(x), delta, A, pack(B), pack(C), self.D.float(),
+                              z=pack(z), delta_bias=bias, delta_softplus=True)
+        out = self.out_proj(y.transpose(1, 2))
+        return out.reshape(batch + padding, width, -1)[:batch, :length]

@@ -79,9 +79,19 @@ def main():
             model.to(memory_format=torch.channels_last)
         return model
 
+    candidate = cfg["model"].get("scan_backend", "cuda")
+    if candidate == "cuda":
+        candidate = "packed_short"
+    use_bf16 = cfg["train"].get("amp_dtype") == "bf16"
+    objective = None
+    if use_bf16:
+        if candidate != "aligned_short":
+            parser.error("BF16 timing requires scan_backend='aligned_short'")
+        objective = adapter.tf_mamba_precision(cfg["train"], loss_fn)["training_objective"]
+
     def check_correctness():
         expected = make_model("cuda")
-        packed = make_model("packed_short")
+        packed = make_model(candidate)
         pred_ref = expected(wave)
         loss_ref = loss_fn(pred_ref, target)
         loss_ref.backward()
@@ -94,7 +104,7 @@ def main():
         relative = ((first - second).norm() / first.norm().clamp_min(1e-12)).item()
         torch.testing.assert_close(pred_new, pred_ref, atol=2e-6, rtol=2e-5)
         assert relative < 1e-3, relative
-        return {"strict_checkpoint_load": True,
+        return {"dtype": "float32", "strict_checkpoint_load": True,
                 "output_max_abs_difference": (pred_new - pred_ref).abs().max().item(),
                 "loss_abs_difference": (loss_new - loss_ref).abs().item(),
                 "gradient_relative_l2_difference": relative,
@@ -105,14 +115,20 @@ def main():
     gc.collect()
     torch.cuda.empty_cache()
     timings = []
-    for backend in ("cuda", "packed_short"):
+    cases = [("cuda", "float32"), (candidate, "float32")]
+    if use_bf16:
+        cases.append((candidate, "bfloat16"))
+    for backend, dtype in cases:
         model = make_model(backend)
         optimizer, _ = adapter._optimizer_and_scheduler(
             model, cfg["train"], int(cfg["train"].get("epochs", 100)))
 
         def step():
             optimizer.zero_grad(set_to_none=True)
-            loss = loss_fn(model(wave), target)
+            if dtype == "bfloat16":
+                loss, _ = objective(model, wave, target)
+            else:
+                loss = loss_fn(model(wave), target)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 10.0)
             optimizer.step()
@@ -131,7 +147,8 @@ def main():
         assert torch.isfinite(loss)
         assert all(p.grad is not None and torch.isfinite(p.grad).all()
                    for p in model.parameters())
-        timings.append({"backend": backend, "batch_ms": elapsed,
+        timings.append({"backend": backend, "dtype": dtype, "batch_ms": elapsed,
+                        "samples_per_second": batch_size * 1000 / statistics.median(elapsed),
                         "median_ms": statistics.median(elapsed),
                         "peak_allocated_gib": torch.cuda.max_memory_allocated(device) / 1024 ** 3,
                         "finite_gradients": True, "last_loss": loss.item()})
@@ -143,7 +160,7 @@ def main():
     payload = {
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "torch": torch.__version__, "gpu": torch.cuda.get_device_name(device),
-        "device": str(device), "dtype": "float32", "wave_shape": list(wave.shape),
+        "device": str(device), "dtype": "mixed" if use_bf16 else "float32", "wave_shape": list(wave.shape),
         "seed": seed, "warmup": args.warmup, "steps": args.steps,
         "channels_last": args.channels_last,
         "timing_boundary": "GPU-resident real batch: model, loss, backward, clip_grad, optimizer; excludes data loading and H2D",
@@ -154,7 +171,7 @@ def main():
         "locata_source": adapter.git_state(args.locata_root),
         "packed_scan_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
         "checks": checks, "timings": timings,
-        "speedup": timings[0]["median_ms"] / timings[1]["median_ms"],
+        "speedup": timings[0]["median_ms"] / timings[-1]["median_ms"],
     }
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(payload, indent=2) + "\n")

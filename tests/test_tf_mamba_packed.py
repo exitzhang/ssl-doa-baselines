@@ -107,18 +107,21 @@ def test_unsupported_calls_use_original_forward(monkeypatch, mode):
     assert calls == [token]
 
 
-def test_model_axis_routing_checkpoint_and_no_global_mutation(tmp_path):
+@pytest.mark.parametrize("backend", ["packed_short", "aligned_short"])
+def test_model_axis_routing_checkpoint_and_no_global_mutation(tmp_path, backend):
+    from ssl_doa_baselines.tf_mamba.packed_scan import AlignedShortMamba
+    expected = PackedShortMamba if backend == "packed_short" else AlignedShortMamba
     from mamba_ssm.modules import mamba_simple
     scan = mamba_simple.selective_scan_fn
     original_forward = Mamba.forward
     cfg = dict(sample_rate=16000, input_sample_rate=16000, n_fft=512,
                hop_length=160, d_model=8, num_blocks=2, expand_factors=[2, 2], d_state=8)
     reference = build_model("tf_mamba", cfg).cuda().eval()
-    packed = build_model("tf_mamba", dict(cfg, scan_backend="packed_short")).cuda().train()
+    packed = build_model("tf_mamba", dict(cfg, scan_backend=backend)).cuda().train()
     packed.load_state_dict(reference.state_dict(), strict=True)
     for block in packed.blocks:
         assert type(block.temporal_mamba.bimamba.forward_mamba) is Mamba
-        assert isinstance(block.frequency_mamba.bimamba.forward_mamba, PackedShortMamba)
+        assert isinstance(block.frequency_mamba.bimamba.forward_mamba, expected)
     packed(torch.randn(2, 5334, 3, device="cuda")).mean().backward()
     assert all(p.grad is not None and torch.isfinite(p.grad).all()
                for p in packed.parameters())
@@ -126,7 +129,7 @@ def test_model_axis_routing_checkpoint_and_no_global_mutation(tmp_path):
     path = tmp_path / "packed.pth"
     save_checkpoint(path, packed)
     loaded = load_model(path, device="cuda")
-    assert loaded.config["scan_backend"] == "packed_short"
+    assert loaded.config["scan_backend"] == backend
     assert list(loaded.state_dict()) == list(reference.state_dict())
     packed.eval()
     wave = torch.randn(1, 5334, 3, device="cuda")
@@ -134,3 +137,76 @@ def test_model_axis_routing_checkpoint_and_no_global_mutation(tmp_path):
         torch.testing.assert_close(loaded(wave), packed(wave), atol=0, rtol=0)
     # Both checkpoint directions keep the original parameter names and shapes.
     reference.load_state_dict(loaded.state_dict(), strict=True)
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("length", [34, 64])
+def test_aligned_short_equivalence_and_isolation(dtype, length, monkeypatch):
+    from ssl_doa_baselines.tf_mamba import packed_scan
+    if dtype == torch.bfloat16 and not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 CUDA required")
+    torch.manual_seed(42)
+    ref = Mamba(64).cuda()
+    fast = packed_scan.AlignedShortMamba(64).cuda()
+    fast.load_state_dict(ref.state_dict(), strict=True)
+    shapes = []
+
+    def record(u, *args, **kwargs):
+        shapes.append(tuple(u.shape))
+        return selective_scan_fn(u, *args, **kwargs)
+
+    monkeypatch.setattr(packed_scan, "selective_scan_fn", record)
+    x = torch.randn(17, 64, length, device="cuda").transpose(1, 2).requires_grad_()
+    y = x.detach().clone().requires_grad_()
+    other = y.detach().clone()
+    other[:5] *= 100
+    with torch.cuda.amp.autocast(enabled=dtype != torch.float32, dtype=dtype):
+        a, b = ref(x), fast(y)
+        changed = fast(other)
+    assert shapes == ([(3, 128, 252)] if length == 34 else [(6, 128, 204)]) * 2
+    assert torch.equal(b[5:], changed[5:])
+    grad = torch.autograd.grad(b[5].float().sum(), y, retain_graph=True)[0]
+    assert grad[5].norm() > 0
+    assert torch.count_nonzero(grad[:5]) == torch.count_nonzero(grad[6:]) == 0
+    upstream = torch.randn_like(a)
+    a.backward(upstream)
+    b.backward(upstream)
+    tol = {torch.float32: 2e-5, torch.float16: 0.005, torch.bfloat16: 0.03}[dtype]
+    for actual, expected in [(b, a), (y.grad, x.grad)] + [
+            (q.grad, p.grad) for p, q in zip(ref.parameters(), fast.parameters())]:
+        assert (actual.float() - expected.float()).norm() <= tol * expected.float().norm()
+
+
+def test_aligned_fallback_on_unrepresentable_reset(monkeypatch):
+    from ssl_doa_baselines.tf_mamba.packed_scan import AlignedShortMamba
+    layer = AlignedShortMamba(16).cuda()
+    layer.A_log.data.fill_(-20.)
+    monkeypatch.setattr(Mamba, "forward", lambda self, x: x)
+    x = torch.randn(17, 34, 16, device="cuda")
+    with torch.cuda.amp.autocast(dtype=torch.float16):
+        assert layer(x) is x
+
+
+def test_bf16_trainer_objective_and_fp32_loss():
+    from integrations.locata.adapter import tf_mamba_precision
+    if not torch.cuda.is_bf16_supported():
+        pytest.skip("BF16 CUDA required")
+
+    def loss_fn(pred, target):
+        assert not torch.is_autocast_enabled() and pred.dtype == torch.float32
+        return (pred - target).square().mean()
+
+    options = tf_mamba_precision(dict(amp=True, amp_dtype="bf16"), loss_fn)
+    assert not options["use_amp"]
+    model = build_model("tf_mamba", dict(sample_rate=16000, n_fft=512, hop_length=160,
+                        num_blocks=1, expand_factors=[2], scan_backend="aligned_short")).cuda()
+    dtypes = []
+    model.register_forward_hook(lambda m, args, out: dtypes.append(out.dtype))
+    x = torch.randn(1, 5334, 3, device="cuda")
+    loss, terms = options["training_objective"](model, x, torch.zeros(1, 181, device="cuda"))
+    loss.backward()
+    assert all(torch.isfinite(p.grad).all() for p in model.parameters())
+    assert not terms
+    with torch.no_grad():
+        model.eval()(x)
+    assert dtypes == [torch.bfloat16, torch.float32]

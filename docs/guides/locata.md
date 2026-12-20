@@ -81,7 +81,7 @@ batch2、2个训练batch及2个验证batch，检查了有限梯度、权重更�
 ## TF-Mamba训练步基准
 
 优化实现及单独配方见[短序列训练优化](../reference/frontends.md#tf-mamba短序列训练优化)。
-正式训练选择 `tf_mamba_dicit_16k_packed.toml`；此选择不修改旧运行的配置和权重。
+48→16 kHz 的 FP32 打包配方为 `tf_mamba_dicit_16k_packed.toml`。
 下面的有界探针比较两个后端的严格权重加载、输出、全部参数梯度及训练步耗时：
 
 ```bash
@@ -97,6 +97,21 @@ python integrations/locata/benchmark_tf_mamba.py \
 不含DataLoader等待和H2D。只输出指定JSON，不保存或覆盖训练checkpoint。
 默认预热3步、计时8步，FP32；`--channels-last` 可匹配当前LOCATA Trainer的卷积内存格式。
 JSON记录计时样本、梯度误差、配置、checkpoint哈希和源码身份。
+
+### 原生 16 kHz 的 BF16 配方
+
+原生 16 kHz 数据使用 [tf_mamba_dicit_native16k_bf16.toml](../../integrations/locata/configs/tf_mamba_dicit_native16k_bf16.toml)。
+选择支持 BF16 的 CUDA 设备和提供 `Trainer(training_objective=...)` 的 LOCATA 版本
+（已测 `7b64f96`）。正式运行使用新输出目录。已启动的任务继续使用启动时的源码和配置。
+
+- `[train]` 下 `amp=true` 与 `amp_dtype="bf16"` 一起启用 BF16 前向。适配器用
+  training_objective 控制精度，关闭 Trainer 的 FP16 autocast 和 GradScaler。
+  损失与验证均用 FP32。仅设 `amp=true` 仍沿用旧 FP16 行为。
+- 保留对齐打包且全程 FP32 时，设 `amp=false` 并移除 `amp_dtype`。
+- 复测时替换上例的配置和数据路径，加 `--channels-last`。可省略 checkpoint，
+  或使用相同原生前端的权重。新配方依次测原版 FP32、对齐打包 FP32、对齐打包 BF16。
+  严格输出及梯度对照使用 FP32，速度比为原版与末组的中位耗时之比。
+  对比不同 batch 时按 `samples_per_second` 判断吞吐。
 
 ## 中间与最终产物
 

@@ -133,3 +133,17 @@ def test_scan_config_roundtrip_and_legacy_defaults(tmp_path):
     legacy.config.pop("scan_pack_size")
     save_checkpoint(tmp_path / "legacy.pth", legacy)
     assert load_model(tmp_path / "legacy.pth").scan_backend == "cuda"
+
+
+def test_native_aligned_bf16_recipe_and_legacy_precision():
+    from integrations.locata.adapter import tf_mamba_precision
+    root = Path(__file__).resolve().parents[1] / "integrations/locata/configs"
+    expected = load_toml(root / "tf_mamba_dicit_native16k_30k.toml")
+    expected["model"].update(scan_backend="aligned_short", scan_pack_size=7)
+    expected["train"].update(amp=True, amp_dtype="bf16")
+    assert load_toml(root / "tf_mamba_dicit_native16k_bf16.toml") == expected
+    for flag in (True, False):
+        assert tf_mamba_precision(dict(amp=flag), None) == {"use_amp": flag}
+    for cfg in [dict(amp=False, amp_dtype="bf16"), dict(amp=True, amp_dtype="bad")]:
+        with pytest.raises(ValueError):
+            tf_mamba_precision(cfg, None)

@@ -599,6 +599,27 @@ def _optimizer_and_scheduler(model, train_cfg: Dict[str, Any], epochs: int):
     return optimizer, scheduler
 
 
+def tf_mamba_precision(train_cfg, loss_fn):
+    """Trainer kwargs for the original FP32/FP16 path or local BF16 autocast."""
+    amp = bool(train_cfg.get("amp", True))
+    dtype = train_cfg.get("amp_dtype", "fp16")
+    if dtype == "fp16":
+        return {"use_amp": amp}
+    if dtype != "bf16" or not amp:
+        raise ValueError("TF-Mamba amp_dtype must be fp16 or bf16, with amp=true for bf16")
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        raise RuntimeError("TF-Mamba BF16 requires a BF16-capable CUDA device")
+
+    def objective(model, inputs, labels):
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            pred = model(inputs)
+        return loss_fn(pred.float(), labels), {}
+
+    # LOCATA's built-in AMP flag controls FP16 autocast and GradScaler
+    # together. Keep both off so validation, loss and optimizer stay FP32.
+    return {"use_amp": False, "training_objective": objective}
+
+
 def train_tf_mamba(model, data_cfg, train_cfg, *, device_index: int,
                    out_dir: str, seed: int, log_dir: str, log_path: str) -> str:
     """Train with LOCATA's ``Trainer``; returns the exported checkpoint path."""
@@ -607,6 +628,7 @@ def train_tf_mamba(model, data_cfg, train_cfg, *, device_index: int,
     batch_size = int(train_cfg.get("batch_size", 16))
     workers = int(train_cfg.get("num_workers", 8))
 
+    precision = tf_mamba_precision(train_cfg, sym["mse_kl_loss"])
     n_mics = model_n_mics(model)
     train_ds = build_heatmap_dataset(data_cfg["train_root"], data_cfg,
                                      use_val=False, n_mics=n_mics)
@@ -634,8 +656,8 @@ def train_tf_mamba(model, data_cfg, train_cfg, *, device_index: int,
         eval_every=int(train_cfg.get("eval_every", 5)),
         scheduler=scheduler,
         patience=train_cfg.get("patience", 6),
-        use_amp=bool(train_cfg.get("amp", True)),
         seed=seed,
+        **precision,
     )
     trainer.train()
     trainer.close()
