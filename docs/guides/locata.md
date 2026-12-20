@@ -138,3 +138,12 @@ IPDnet/IPDnet2 的 DICIT 评测必须给 `--validation`；文件身份与 checkp
 历史 `forward_ms_per_frame` 与前端/模板分解口径分别保留，不能将不同计时边界放进一列直接排序。
 
 结果入口见 [RESULTS](../../RESULTS.md)，正式跨模型报告位于可选的 SSL 外层 Record。新增或替换 checkpoint 时更新报告来源与选定快照，不修改旧运行的 JSON。
+
+### TF-Mamba 按整轮续训
+
+在 `train_then_eval.py` 或 `run.py ... train` 上增加 `--resume /previous/run/last.pth`。
+使用新输出目录，保留原数据、模型结构、优化器、seed 和总轮数。原目录中的
+`best.pth` 随历史最佳验证损失一起继承，后续只有验证改善才替换。
+例如已完成 5 轮、计划共 100 轮时仍传 `--epochs 100`，从第 6 轮起最多再跑 95 轮。
+恢复 Adam 状态、调度器和早停计数。切换 BF16 时保留 FP32 权重及优化器状态。
+原 checkpoint 未保存数据加载和增强的随机数状态，重启后的样本序列可能变化。

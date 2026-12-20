@@ -15,6 +15,8 @@ in ``_to_zenith`` and is recorded in the resolved config.
 """
 
 import json
+import math
+import shutil
 import subprocess
 import sys
 import time
@@ -620,6 +622,51 @@ def tf_mamba_precision(train_cfg, loss_fn):
     return {"use_amp": False, "training_objective": objective}
 
 
+def _resume_tf_mamba(trainer, path: Path, total_epochs: int, seed: int):
+    """Restore all training state strictly, preserving the original cosine horizon."""
+    state = torch.load(path, map_location="cpu", weights_only=False)
+    start = state["next_epoch"]
+    if (start != state["epoch"] + 1 or not 0 < start < total_epochs
+            or state["total_epochs"] != total_epochs or state["seed"] != seed):
+        raise ValueError("Checkpoint epoch, total budget or seed mismatch")
+    if state.get("coarse_supervision") is not None:
+        raise ValueError("TF-Mamba expects single-spectrum supervision")
+    trainer.model.load_state_dict(state["model_state_dict"], strict=True)
+    trainer.optimizer.load_state_dict(state["optimizer_state_dict"])
+    if not trainer.optimizer.state:
+        raise ValueError("Missing optimizer moments")
+    schedule = state["scheduler_state_dict"]
+    if (trainer.scheduler is None) != (schedule is None):
+        raise ValueError("Checkpoint scheduler mismatch")
+    if schedule is not None:
+        if schedule["T_max"] != total_epochs or schedule["last_epoch"] != start:
+            raise ValueError("Checkpoint cosine schedule does not match epoch budget")
+        trainer.scheduler.load_state_dict(schedule)
+        if trainer.scheduler.get_last_lr() != [g["lr"] for g in trainer.optimizer.param_groups]:
+            raise ValueError("Optimizer and scheduler learning rates disagree")
+    if trainer.scaler.is_enabled() and state["scaler_state_dict"]:
+        trainer.scaler.load_state_dict(state["scaler_state_dict"])
+
+    trainer.start_epoch = start
+    trainer.total_epochs = total_epochs
+    trainer.epochs = total_epochs - start
+    trainer.trigger_times = state["trigger_times"]
+    trainer.best_val_loss = state["best_val_loss"]
+    if math.isfinite(trainer.best_val_loss):
+        previous = path.with_name("best.pth")
+        best = torch.load(previous, map_location="cpu", weights_only=False)
+        if best["val_loss"] != trainer.best_val_loss or best["epoch"] >= start:
+            raise ValueError("Previous best.pth does not match the resumed run")
+        # Keep the earlier winner eligible even if no later validation improves.
+        with previous.open("rb") as src, Path(trainer.best_path).open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+    trainer.logger.info(
+        f"Resumed {path} at epoch {start + 1}/{total_epochs}, remaining={trainer.epochs}, "
+        f"lr={trainer.optimizer.param_groups[0]['lr']:.12g}, "
+        f"optimizer_states={len(trainer.optimizer.state)}, best_val_loss={trainer.best_val_loss}, "
+        f"trigger_times={trainer.trigger_times}")
+
+
 def train_tf_mamba(model, data_cfg, train_cfg, *, device_index: int,
                    out_dir: str, seed: int, log_dir: str, log_path: str) -> str:
     """Train with LOCATA's ``Trainer``; returns the exported checkpoint path."""
@@ -659,8 +706,12 @@ def train_tf_mamba(model, data_cfg, train_cfg, *, device_index: int,
         seed=seed,
         **precision,
     )
-    trainer.train()
-    trainer.close()
+    try:
+        if train_cfg.get("resume"):
+            _resume_tf_mamba(trainer, Path(train_cfg["resume"]), epochs, seed)
+        trainer.train()
+    finally:
+        trainer.close()
 
     best = Path(out_dir) / "best.pth"
     if not best.is_file():

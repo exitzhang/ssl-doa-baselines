@@ -222,6 +222,14 @@ def cmd_train(args) -> int:
 
     locata_root = adapter.ensure_locata(args.locata_root)
     out_dir = _run_dir(cfg, args, "train")
+    if args.resume:
+        if model_section(cfg)["name"] != "tf_mamba":
+            raise ValueError("--resume is only supported for TF-Mamba")
+        if any((out_dir / name).exists() for name in
+               ("config.json", "last.pth", "best.pth", "checkpoint.pth", "train.log")):
+            raise FileExistsError("Use a new output directory for resumed training")
+        train_cfg["resume"] = str(Path(args.resume).resolve(strict=True))
+        cfg["train"] = train_cfg
     out_dir.mkdir(parents=True, exist_ok=True)
     seed = int(train_cfg.get("seed", cfg.get("run", {}).get("seed", 42)))
     adapter.seed_everything(seed)
@@ -705,6 +713,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_smoke)
 
     t = sub.add_parser("train")
+    t.add_argument("--resume", help="TF-Mamba last.pth, --epochs remains the total budget")
     t.add_argument("--epochs", type=int, default=None)
     t.add_argument("--max-train-batches", type=int, default=None)
     t.set_defaults(func=cmd_train)
