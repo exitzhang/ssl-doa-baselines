@@ -592,13 +592,36 @@ def _optimizer_and_scheduler(model, train_cfg: Dict[str, Any], epochs: int):
         optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd)
     else:
         raise ValueError(f"Unsupported optimizer {opt_name!r}")
-    scheduler = None
-    if str(train_cfg.get("scheduler", "cosine")).lower() == "cosine":
+    schedule = str(train_cfg.get("scheduler", "cosine")).lower()
+    if schedule == "cosine":
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             optimizer, T_max=max(epochs, 1),
             eta_min=float(train_cfg.get("eta_min", 1e-6)),
         )
+    elif schedule == "step":
+        step_size = train_cfg.get("step_size")
+        gamma = train_cfg.get("scheduler_gamma")
+        if type(step_size) is not int or step_size < 1:
+            raise ValueError("StepLR requires a positive integer step_size in epochs")
+        if not isinstance(gamma, (float, int)) or not 0 < gamma < 1:
+            raise ValueError("StepLR requires 0 < scheduler_gamma < 1")
+        scheduler = torch.optim.lr_scheduler.StepLR(
+            optimizer, step_size=step_size, gamma=gamma)
+    elif schedule == "none":
+        scheduler = None
+    else:
+        raise ValueError(f"Unsupported TF-Mamba scheduler {schedule!r}")
     return optimizer, scheduler
+
+
+def tf_mamba_loss(train_cfg):
+    """Use the same spectrum objective in training, validation and benchmarks."""
+    name = train_cfg.get("loss", "mse_kl")
+    if name == "mse":
+        return torch.nn.functional.mse_loss
+    if name == "mse_kl":
+        return locata_symbols()["mse_kl_loss"]
+    raise ValueError(f"Unsupported TF-Mamba loss {name!r}")
 
 
 def tf_mamba_precision(train_cfg, loss_fn):
@@ -623,7 +646,7 @@ def tf_mamba_precision(train_cfg, loss_fn):
 
 
 def _resume_tf_mamba(trainer, path: Path, total_epochs: int, seed: int):
-    """Restore all training state strictly, preserving the original cosine horizon."""
+    """Restore training state only when the scheduler matches the requested recipe."""
     state = torch.load(path, map_location="cpu", weights_only=False)
     start = state["next_epoch"]
     if (start != state["epoch"] + 1 or not 0 < start < total_epochs
@@ -631,16 +654,20 @@ def _resume_tf_mamba(trainer, path: Path, total_epochs: int, seed: int):
         raise ValueError("Checkpoint epoch, total budget or seed mismatch")
     if state.get("coarse_supervision") is not None:
         raise ValueError("TF-Mamba expects single-spectrum supervision")
-    trainer.model.load_state_dict(state["model_state_dict"], strict=True)
-    trainer.optimizer.load_state_dict(state["optimizer_state_dict"])
-    if not trainer.optimizer.state:
-        raise ValueError("Missing optimizer moments")
     schedule = state["scheduler_state_dict"]
     if (trainer.scheduler is None) != (schedule is None):
         raise ValueError("Checkpoint scheduler mismatch")
     if schedule is not None:
-        if schedule["T_max"] != total_epochs or schedule["last_epoch"] != start:
-            raise ValueError("Checkpoint cosine schedule does not match epoch budget")
+        expected = trainer.scheduler.state_dict()
+        keys = ("base_lrs", "step_size", "gamma", "T_max", "eta_min")
+        if schedule.get("last_epoch") != start or any(
+                schedule.get(k) != expected.get(k) for k in keys):
+            raise ValueError("Checkpoint scheduler does not match recipe or epoch")
+    trainer.model.load_state_dict(state["model_state_dict"], strict=True)
+    trainer.optimizer.load_state_dict(state["optimizer_state_dict"])
+    if not trainer.optimizer.state:
+        raise ValueError("Missing optimizer moments")
+    if schedule is not None:
         trainer.scheduler.load_state_dict(schedule)
         if trainer.scheduler.get_last_lr() != [g["lr"] for g in trainer.optimizer.param_groups]:
             raise ValueError("Optimizer and scheduler learning rates disagree")
@@ -675,7 +702,8 @@ def train_tf_mamba(model, data_cfg, train_cfg, *, device_index: int,
     batch_size = int(train_cfg.get("batch_size", 16))
     workers = int(train_cfg.get("num_workers", 8))
 
-    precision = tf_mamba_precision(train_cfg, sym["mse_kl_loss"])
+    loss_fn = tf_mamba_loss(train_cfg)
+    precision = tf_mamba_precision(train_cfg, loss_fn)
     n_mics = model_n_mics(model)
     train_ds = build_heatmap_dataset(data_cfg["train_root"], data_cfg,
                                      use_val=False, n_mics=n_mics)
@@ -692,7 +720,7 @@ def train_tf_mamba(model, data_cfg, train_cfg, *, device_index: int,
         train_dataloader=train_loader,
         val_dataloader=val_loader,
         optimizer=optimizer,
-        loss_fn=sym["mse_kl_loss"],
+        loss_fn=loss_fn,
         save_dir=out_dir,
         device_index=device_index,
         epochs=epochs,
@@ -821,7 +849,7 @@ def _curve_points(metrics_by_key: Dict[str, dict], acc: int) -> List[dict]:
 
 
 def lock_working_point(metrics_by_key: Dict[str, dict], acc: int = 10) -> dict:
-    """Validation-locked operating point: max F1@10, tie-break by lower FAR."""
+    """Maximize validation F1 at the requested tolerance, breaking ties by lower FAR."""
     points = _curve_points(metrics_by_key, acc)
     if not points:
         raise ValueError("No operating points to select from")

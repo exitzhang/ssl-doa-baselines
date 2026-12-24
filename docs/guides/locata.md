@@ -113,6 +113,21 @@ JSON记录计时样本、梯度误差、配置、checkpoint哈希和源码身份
   严格输出及梯度对照使用 FP32，速度比为原版与末组的中位耗时之比。
   对比不同 batch 时按 `samples_per_second` 判断吞吐。
 
+### TF-Mamba 论文训练配方（三麦适配）
+
+单独选择 [tf_mamba_dicit_native16k_paper.toml](../../integrations/locata/configs/tf_mamba_dicit_native16k_paper.toml)
+作为 `--config`，配合与原生 16 kHz BF16 对照相同的 `--data-config`。首次运行从头初始化，
+使用独立输出目录。旧配方继续使用 sigmoid、MSE + KL 和余弦退火。
+
+- 按 [Xiao 和 Das，Interspeech 2025，§3.2.3、§4.2](https://www.isca-archive.org/interspeech_2025/xiao25_interspeech.pdf#page=3)
+  使用 tanh、181 点空间谱纯 MSE、AdamW、初始学习率 0.001、StepLR 和最多 100 轮。
+  沿用每 5 轮验证一次的节奏，连续 4 次验证 MSE 未下降即早停，对应 20 轮。
+- 论文未报告 StepLR 的间隔和系数。本地设 `step_size=20`、`scheduler_gamma=0.5`，
+  在每轮结束后推进，第 21 轮学习率首次降为 0.0005。续训时核对调度器参数和已完成轮数。
+- 沿用三麦多源、片段级读出、σ=3°、5–30 dB 增强以及 batch 8、权重衰减 0.01 和 BF16 前向。
+  训练损失和验证使用 FP32。与论文双麦、−10 至 10 dB 数据设置有区别。
+  用验证集 F1@5 锁定峰值比例，DICIT 复用该阈值。对比旧结果时也应按 5° 重新选验证点。
+
 ## 中间与最终产物
 
 | 产物 | 含义 |

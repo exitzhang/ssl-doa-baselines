@@ -60,7 +60,7 @@ def main():
     rows = [dataset[i] for i in range(batch_size)]
     wave = torch.stack([row[0] for row in rows]).to(device)
     target = torch.stack([row[1] for row in rows]).to(device)
-    loss_fn = adapter.locata_symbols()["mse_kl_loss"]
+    loss_fn = adapter.tf_mamba_loss(cfg["train"])
     original = build_model("tf_mamba", dict(cfg["model"], scan_backend="cuda"))
     initial = original.state_dict()
     if args.checkpoint:

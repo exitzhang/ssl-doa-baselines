@@ -9,10 +9,14 @@ from integrations.locata.adapter import _optimizer_and_scheduler, _resume_tf_mam
 from integrations.locata.run import build_parser
 
 
-def test_resume_keeps_epoch_budget_moments_and_previous_best(tmp_path):
-    def make_trainer():
+@pytest.mark.parametrize("config", [
+    {"scheduler": "cosine"},
+    {"scheduler": "step", "step_size": 5, "scheduler_gamma": 0.5, "lr": 1e-3},
+])
+def test_resume_keeps_epoch_budget_moments_and_previous_best(tmp_path, config):
+    def make_trainer(cfg=config):
         model = torch.nn.Linear(3, 1)
-        opt, schedule = _optimizer_and_scheduler(model, {"scheduler": "cosine"}, 100)
+        opt, schedule = _optimizer_and_scheduler(model, cfg, 100)
         return SimpleNamespace(model=model, optimizer=opt, scheduler=schedule,
                                scaler=torch.cuda.amp.GradScaler(enabled=False),
                                logger=logging.getLogger("test"), best_path=tmp_path / "copy.pth")
@@ -31,6 +35,11 @@ def test_resume_keeps_epoch_budget_moments_and_previous_best(tmp_path):
     torch.save(state, last)
     torch.save(dict(epoch=2, val_loss=2.5, model_state_dict=old.model.state_dict()),
                tmp_path / "best.pth")
+    if config["scheduler"] == "step":
+        for override in (dict(scheduler="cosine"), dict(step_size=4),
+                         dict(scheduler_gamma=0.1), dict(lr=1e-4)):
+            with pytest.raises(ValueError, match="scheduler"):
+                _resume_tf_mamba(make_trainer(dict(config, **override)), last, 100, 42)
     new = make_trainer()
     with pytest.raises(ValueError, match="budget"):
         _resume_tf_mamba(new, last, 95, 42)
