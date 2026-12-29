@@ -34,6 +34,7 @@ def main(argv=None) -> int:
     p.add_argument("--output", required=True)
     p.add_argument("--seed", type=int, default=None)
     p.add_argument("--device-index", type=int, default=0)
+    p.add_argument("--resume", help="TF-Mamba last.pth from a previous run")
     p.add_argument("--epochs", type=int, default=None)
     p.add_argument("--max-train-batches", type=int, default=None)
     p.add_argument("--python", default=sys.executable)
@@ -49,6 +50,8 @@ def main(argv=None) -> int:
         common += ["--seed", str(args.seed)]
 
     train_extra = []
+    if args.resume:
+        train_extra += ["--resume", str(Path(args.resume).resolve())]
     if args.epochs is not None:
         train_extra += ["--epochs", str(args.epochs)]
     if args.max_train_batches is not None:

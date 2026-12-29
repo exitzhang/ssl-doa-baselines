@@ -72,6 +72,11 @@ the icosahedral CNN code is AGPL-3.0.
   band, configurable output activation (`sigmoid` to match the shared heatmap
   loss), clip-level spectrum readout.
 - The model requires `mamba-ssm==2.1.0` and a CUDA build.
+- The optional `tf_mamba/packed_scan.py` training backend adapts the Mamba
+  projection/convolution path from `mamba-ssm` 2.1.0, copyright 2023 Tri Dao
+  and Albert Gu, Apache-2.0; the license is included as
+  `src/ssl_doa_baselines/tf_mamba/MAMBA_LICENSE`. It adds local short-sequence
+  scan packing and leaves the installed CUDA kernels and module globals intact.
 
 ## IPDnet / IPDnet2-Small
 

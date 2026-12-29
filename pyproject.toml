@@ -33,4 +33,4 @@ ssl-doa-baselines = "ssl_doa_baselines.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-ssl_doa_baselines = ["../configs/*.toml"]
+ssl_doa_baselines = ["../configs/*.toml", "tf_mamba/MAMBA_LICENSE"]

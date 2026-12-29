@@ -15,6 +15,8 @@ in ``_to_zenith`` and is recorded in the resolved config.
 """
 
 import json
+import math
+import shutil
 import subprocess
 import sys
 import time
@@ -590,13 +592,106 @@ def _optimizer_and_scheduler(model, train_cfg: Dict[str, Any], epochs: int):
         optimizer = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=wd)
     else:
         raise ValueError(f"Unsupported optimizer {opt_name!r}")
-    scheduler = None
-    if str(train_cfg.get("scheduler", "cosine")).lower() == "cosine":
+    schedule = str(train_cfg.get("scheduler", "cosine")).lower()
+    if schedule == "cosine":
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             optimizer, T_max=max(epochs, 1),
             eta_min=float(train_cfg.get("eta_min", 1e-6)),
         )
+    elif schedule == "step":
+        step_size = train_cfg.get("step_size")
+        gamma = train_cfg.get("scheduler_gamma")
+        if type(step_size) is not int or step_size < 1:
+            raise ValueError("StepLR requires a positive integer step_size in epochs")
+        if not isinstance(gamma, (float, int)) or not 0 < gamma < 1:
+            raise ValueError("StepLR requires 0 < scheduler_gamma < 1")
+        scheduler = torch.optim.lr_scheduler.StepLR(
+            optimizer, step_size=step_size, gamma=gamma)
+    elif schedule == "none":
+        scheduler = None
+    else:
+        raise ValueError(f"Unsupported TF-Mamba scheduler {schedule!r}")
     return optimizer, scheduler
+
+
+def tf_mamba_loss(train_cfg):
+    """Use the same spectrum objective in training, validation and benchmarks."""
+    name = train_cfg.get("loss", "mse_kl")
+    if name == "mse":
+        return torch.nn.functional.mse_loss
+    if name == "mse_kl":
+        return locata_symbols()["mse_kl_loss"]
+    raise ValueError(f"Unsupported TF-Mamba loss {name!r}")
+
+
+def tf_mamba_precision(train_cfg, loss_fn):
+    """Trainer kwargs for the original FP32/FP16 path or local BF16 autocast."""
+    amp = bool(train_cfg.get("amp", True))
+    dtype = train_cfg.get("amp_dtype", "fp16")
+    if dtype == "fp16":
+        return {"use_amp": amp}
+    if dtype != "bf16" or not amp:
+        raise ValueError("TF-Mamba amp_dtype must be fp16 or bf16, with amp=true for bf16")
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        raise RuntimeError("TF-Mamba BF16 requires a BF16-capable CUDA device")
+
+    def objective(model, inputs, labels):
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            pred = model(inputs)
+        return loss_fn(pred.float(), labels), {}
+
+    # LOCATA's built-in AMP flag controls FP16 autocast and GradScaler
+    # together. Keep both off so validation, loss and optimizer stay FP32.
+    return {"use_amp": False, "training_objective": objective}
+
+
+def _resume_tf_mamba(trainer, path: Path, total_epochs: int, seed: int):
+    """Restore training state only when the scheduler matches the requested recipe."""
+    state = torch.load(path, map_location="cpu", weights_only=False)
+    start = state["next_epoch"]
+    if (start != state["epoch"] + 1 or not 0 < start < total_epochs
+            or state["total_epochs"] != total_epochs or state["seed"] != seed):
+        raise ValueError("Checkpoint epoch, total budget or seed mismatch")
+    if state.get("coarse_supervision") is not None:
+        raise ValueError("TF-Mamba expects single-spectrum supervision")
+    schedule = state["scheduler_state_dict"]
+    if (trainer.scheduler is None) != (schedule is None):
+        raise ValueError("Checkpoint scheduler mismatch")
+    if schedule is not None:
+        expected = trainer.scheduler.state_dict()
+        keys = ("base_lrs", "step_size", "gamma", "T_max", "eta_min")
+        if schedule.get("last_epoch") != start or any(
+                schedule.get(k) != expected.get(k) for k in keys):
+            raise ValueError("Checkpoint scheduler does not match recipe or epoch")
+    trainer.model.load_state_dict(state["model_state_dict"], strict=True)
+    trainer.optimizer.load_state_dict(state["optimizer_state_dict"])
+    if not trainer.optimizer.state:
+        raise ValueError("Missing optimizer moments")
+    if schedule is not None:
+        trainer.scheduler.load_state_dict(schedule)
+        if trainer.scheduler.get_last_lr() != [g["lr"] for g in trainer.optimizer.param_groups]:
+            raise ValueError("Optimizer and scheduler learning rates disagree")
+    if trainer.scaler.is_enabled() and state["scaler_state_dict"]:
+        trainer.scaler.load_state_dict(state["scaler_state_dict"])
+
+    trainer.start_epoch = start
+    trainer.total_epochs = total_epochs
+    trainer.epochs = total_epochs - start
+    trainer.trigger_times = state["trigger_times"]
+    trainer.best_val_loss = state["best_val_loss"]
+    if math.isfinite(trainer.best_val_loss):
+        previous = path.with_name("best.pth")
+        best = torch.load(previous, map_location="cpu", weights_only=False)
+        if best["val_loss"] != trainer.best_val_loss or best["epoch"] >= start:
+            raise ValueError("Previous best.pth does not match the resumed run")
+        # Keep the earlier winner eligible even if no later validation improves.
+        with previous.open("rb") as src, Path(trainer.best_path).open("xb") as dst:
+            shutil.copyfileobj(src, dst)
+    trainer.logger.info(
+        f"Resumed {path} at epoch {start + 1}/{total_epochs}, remaining={trainer.epochs}, "
+        f"lr={trainer.optimizer.param_groups[0]['lr']:.12g}, "
+        f"optimizer_states={len(trainer.optimizer.state)}, best_val_loss={trainer.best_val_loss}, "
+        f"trigger_times={trainer.trigger_times}")
 
 
 def train_tf_mamba(model, data_cfg, train_cfg, *, device_index: int,
@@ -607,6 +702,8 @@ def train_tf_mamba(model, data_cfg, train_cfg, *, device_index: int,
     batch_size = int(train_cfg.get("batch_size", 16))
     workers = int(train_cfg.get("num_workers", 8))
 
+    loss_fn = tf_mamba_loss(train_cfg)
+    precision = tf_mamba_precision(train_cfg, loss_fn)
     n_mics = model_n_mics(model)
     train_ds = build_heatmap_dataset(data_cfg["train_root"], data_cfg,
                                      use_val=False, n_mics=n_mics)
@@ -623,7 +720,7 @@ def train_tf_mamba(model, data_cfg, train_cfg, *, device_index: int,
         train_dataloader=train_loader,
         val_dataloader=val_loader,
         optimizer=optimizer,
-        loss_fn=sym["mse_kl_loss"],
+        loss_fn=loss_fn,
         save_dir=out_dir,
         device_index=device_index,
         epochs=epochs,
@@ -634,11 +731,15 @@ def train_tf_mamba(model, data_cfg, train_cfg, *, device_index: int,
         eval_every=int(train_cfg.get("eval_every", 5)),
         scheduler=scheduler,
         patience=train_cfg.get("patience", 6),
-        use_amp=bool(train_cfg.get("amp", True)),
         seed=seed,
+        **precision,
     )
-    trainer.train()
-    trainer.close()
+    try:
+        if train_cfg.get("resume"):
+            _resume_tf_mamba(trainer, Path(train_cfg["resume"]), epochs, seed)
+        trainer.train()
+    finally:
+        trainer.close()
 
     best = Path(out_dir) / "best.pth"
     if not best.is_file():
@@ -748,7 +849,7 @@ def _curve_points(metrics_by_key: Dict[str, dict], acc: int) -> List[dict]:
 
 
 def lock_working_point(metrics_by_key: Dict[str, dict], acc: int = 10) -> dict:
-    """Validation-locked operating point: max F1@10, tie-break by lower FAR."""
+    """Maximize validation F1 at the requested tolerance, breaking ties by lower FAR."""
     points = _curve_points(metrics_by_key, acc)
     if not points:
         raise ValueError("No operating points to select from")

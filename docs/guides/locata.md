@@ -92,6 +92,56 @@ batch2、2个训练batch及2个验证batch，检查了有限梯度、权重更�
 这是适配检查，不是100 epoch正式训练或精度报告。正式batch8的显存与训练时长
 需按启动时资源核实；适配检查的共享GPU耗时不作为速度结论。
 
+## TF-Mamba训练步基准
+
+优化实现及单独配方见[短序列训练优化](../reference/frontends.md#tf-mamba短序列训练优化)。
+48→16 kHz 的 FP32 打包配方为 `tf_mamba_dicit_16k_packed.toml`。
+下面的有界探针比较两个后端的严格权重加载、输出、全部参数梯度及训练步耗时：
+
+```bash
+python integrations/locata/benchmark_tf_mamba.py \
+  --locata-root /path/to/pinned-LOCATA \
+  --config integrations/locata/configs/tf_mamba_dicit_16k_packed.toml \
+  --data-config /path/to/data_local.toml \
+  --checkpoint /path/to/best.pth \
+  --device cuda:0 --batch-size 8 --output /tmp/tf_mamba_benchmark.json
+```
+
+输入为同一批真实、增强后的训练波形；包含模型前端、loss、反向、梯度裁剪和优化器更新，
+不含DataLoader等待和H2D。只输出指定JSON，不保存或覆盖训练checkpoint。
+默认预热3步、计时8步，FP32；`--channels-last` 可匹配当前LOCATA Trainer的卷积内存格式。
+JSON记录计时样本、梯度误差、配置、checkpoint哈希和源码身份。
+
+### 原生 16 kHz 的 BF16 配方
+
+原生 16 kHz 数据使用 [tf_mamba_dicit_native16k_bf16.toml](../../integrations/locata/configs/tf_mamba_dicit_native16k_bf16.toml)。
+选择支持 BF16 的 CUDA 设备和提供 `Trainer(training_objective=...)` 的 LOCATA 版本
+（已测 `7b64f96`）。正式运行使用新输出目录。已启动的任务继续使用启动时的源码和配置。
+
+- `[train]` 下 `amp=true` 与 `amp_dtype="bf16"` 一起启用 BF16 前向。适配器用
+  training_objective 控制精度，关闭 Trainer 的 FP16 autocast 和 GradScaler。
+  损失与验证均用 FP32。仅设 `amp=true` 仍沿用旧 FP16 行为。
+- 保留对齐打包且全程 FP32 时，设 `amp=false` 并移除 `amp_dtype`。
+- 复测时替换上例的配置和数据路径，加 `--channels-last`。可省略 checkpoint，
+  或使用相同原生前端的权重。新配方依次测原版 FP32、对齐打包 FP32、对齐打包 BF16。
+  严格输出及梯度对照使用 FP32，速度比为原版与末组的中位耗时之比。
+  对比不同 batch 时按 `samples_per_second` 判断吞吐。
+
+### TF-Mamba 论文训练配方（三麦适配）
+
+单独选择 [tf_mamba_dicit_native16k_paper.toml](../../integrations/locata/configs/tf_mamba_dicit_native16k_paper.toml)
+作为 `--config`，配合与原生 16 kHz BF16 对照相同的 `--data-config`。首次运行从头初始化，
+使用独立输出目录。旧配方继续使用 sigmoid、MSE + KL 和余弦退火。
+
+- 按 [Xiao 和 Das，Interspeech 2025，§3.2.3、§4.2](https://www.isca-archive.org/interspeech_2025/xiao25_interspeech.pdf#page=3)
+  使用 tanh、181 点空间谱纯 MSE、AdamW、初始学习率 0.001、StepLR 和最多 100 轮。
+  沿用每 5 轮验证一次的节奏，连续 4 次验证 MSE 未下降即早停，对应 20 轮。
+- 论文未报告 StepLR 的间隔和系数。本地设 `step_size=20`、`scheduler_gamma=0.5`，
+  在每轮结束后推进，第 21 轮学习率首次降为 0.0005。续训时核对调度器参数和已完成轮数。
+- 沿用三麦多源、片段级读出、σ=3°、5–30 dB 增强以及 batch 8、权重衰减 0.01 和 BF16 前向。
+  训练损失和验证使用 FP32。与论文双麦、−10 至 10 dB 数据设置有区别。
+  用验证集 F1@5 锁定峰值比例，DICIT 复用该阈值。对比旧结果时也应按 5° 重新选验证点。
+
 ## 中间与最终产物
 
 | 产物 | 含义 |
@@ -117,3 +167,12 @@ IPDnet/IPDnet2 的 DICIT 评测必须给 `--validation`；文件身份与 checkp
 历史 `forward_ms_per_frame` 与前端/模板分解口径分别保留，不能将不同计时边界放进一列直接排序。
 
 结果入口见 [RESULTS](../../RESULTS.md)，正式跨模型报告位于可选的 SSL 外层 Record。新增或替换 checkpoint 时更新报告来源与选定快照，不修改旧运行的 JSON。
+
+### TF-Mamba 按整轮续训
+
+在 `train_then_eval.py` 或 `run.py ... train` 上增加 `--resume /previous/run/last.pth`。
+使用新输出目录，保留原数据、模型结构、优化器、seed 和总轮数。原目录中的
+`best.pth` 随历史最佳验证损失一起继承，后续只有验证改善才替换。
+例如已完成 5 轮、计划共 100 轮时仍传 `--epochs 100`，从第 6 轮起最多再跑 95 轮。
+恢复 Adam 状态、调度器和早停计数。切换 BF16 时保留 FP32 权重及优化器状态。
+原 checkpoint 未保存数据加载和增强的随机数状态，重启后的样本序列可能变化。

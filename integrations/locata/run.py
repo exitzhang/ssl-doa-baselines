@@ -222,6 +222,14 @@ def cmd_train(args) -> int:
 
     locata_root = adapter.ensure_locata(args.locata_root)
     out_dir = _run_dir(cfg, args, "train")
+    if args.resume:
+        if model_section(cfg)["name"] != "tf_mamba":
+            raise ValueError("--resume is only supported for TF-Mamba")
+        if any((out_dir / name).exists() for name in
+               ("config.json", "last.pth", "best.pth", "checkpoint.pth", "train.log")):
+            raise FileExistsError("Use a new output directory for resumed training")
+        train_cfg["resume"] = str(Path(args.resume).resolve(strict=True))
+        cfg["train"] = train_cfg
     out_dir.mkdir(parents=True, exist_ok=True)
     seed = int(train_cfg.get("seed", cfg.get("run", {}).get("seed", 42)))
     adapter.seed_everything(seed)
@@ -283,7 +291,8 @@ def cmd_train(args) -> int:
         acc_threshold=int(decode_cfg.get("source_column", 10)))
     _write_validation(out_dir / "validation.json", model=model, checkpoint=ckpt,
                       result=val_result, locked=wp, cfg=cfg)
-    print(f"[train] validation locked at {wp['key']} (F1@10={wp['F1']:.4f})")
+    print(f"[train] validation locked at {wp['key']} "
+          f"(F1@{wp['acc_threshold']}={wp['F1']:.4f})")
     adapter.write_json(out_dir / "train_result.json", {
         "checkpoint": str(Path(ckpt).resolve()),
         "validation": str((out_dir / "validation.json").resolve()),
@@ -636,7 +645,7 @@ def cmd_eval(args) -> int:
         _write_validation(out, model=model, checkpoint=args.checkpoint,
                           result=result, locked=locked, cfg=cfg)
         print(f"[eval] validation locked at {locked['key']} "
-              f"(F1@10={locked['F1']:.4f}) -> {out}")
+              f"(F1@{locked['acc_threshold']}={locked['F1']:.4f}) -> {out}")
         return 0
 
     if locked is None:
@@ -677,9 +686,10 @@ def cmd_eval(args) -> int:
     if diversity["frames"] > 1 and diversity["unique_frames"] == 1:
         print(f"[eval] WARNING: identical predictions on all {diversity['frames']} "
               "frames; the model has collapsed to a constant output.", file=sys.stderr)
-    m = payload["metrics"][acc[len(acc) // 2]]
+    tolerance = int(decode_cfg.get("source_column", acc[len(acc) // 2]))
+    m = payload["metrics"][tolerance]
     print(f"[eval] {model.model_name} {split} @ threshold {payload['locked_threshold']}: "
-          f"F1@{acc[len(acc) // 2]}={m['F1']:.4f} "
+          f"F1@{tolerance}={m['F1']:.4f} "
           f"P={m['P']:.4f} R={m['R']:.4f} FAR={m['FAR']:.4f} MAE={m['MAE']:.2f} "
           f"inference={payload['inference_ms_per_clip']:.3f} ms/clip "
           f"-> {out}")
@@ -705,6 +715,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_smoke)
 
     t = sub.add_parser("train")
+    t.add_argument("--resume", help="TF-Mamba last.pth, --epochs remains the total budget")
     t.add_argument("--epochs", type=int, default=None)
     t.add_argument("--max-train-batches", type=int, default=None)
     t.set_defaults(func=cmd_train)
