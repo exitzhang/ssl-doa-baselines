@@ -13,7 +13,8 @@ CONTROL = load_toml(CONFIGS / "tf_mamba_dicit_native16k_bf16.toml")
 
 
 def test_paper_recipe_and_step_boundaries():
-    assert PAPER["model"] == dict(CONTROL["model"], activation="tanh")
+    assert PAPER["model"] == dict(CONTROL["model"], activation="tanh",
+                                  scan_backend="aligned_256")
     assert PAPER["data"] == CONTROL["data"]
     assert PAPER["decode"] == dict(CONTROL["decode"], source_column=5)
     cfg = PAPER["train"]
@@ -103,5 +104,6 @@ def test_paper_bf16_update_and_checkpoint(tmp_path):
     save_checkpoint(path, model, config=PAPER)
     loaded = load_model(path, device="cuda")
     assert loaded.decoder.activation == "tanh"
+    assert loaded.scan_backend == "aligned_256"
     with torch.no_grad():
         torch.testing.assert_close(loaded(wave), model.eval()(wave))

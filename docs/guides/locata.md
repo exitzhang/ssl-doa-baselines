@@ -133,6 +133,13 @@ JSON记录计时样本、梯度误差、配置、checkpoint哈希和源码身份
 作为 `--config`，配合与原生 16 kHz BF16 对照相同的 `--data-config`。首次运行从头初始化，
 使用独立输出目录。旧配方继续使用 sigmoid、MSE + KL 和余弦退火。
 
+论文配方默认在 CUDA 训练时使用[双轴 256 对齐](../reference/frontends.md#论文配方的双轴-256-对齐)。
+重放旧训练时可直接使用该次运行保存的 `model.toml`，或将配方副本中的
+`scan_backend` 设回 `"aligned_short"`。使用上述训练步基准时，将 `--config` 指向论文配方，
+加入 `--channels-last`，并使用原生 16 kHz 的数据配置与匹配权重。基准会在相同 BF16
+精度下比较 `aligned_short` 与 `aligned_256` 的中位耗时，另做 FP32 一致性检查并在
+`checks.bf16` 中记录 BF16 的输出、损失和梯度差。
+
 - 按 [Xiao 和 Das，Interspeech 2025，§3.2.3、§4.2](https://www.isca-archive.org/interspeech_2025/xiao25_interspeech.pdf#page=3)
   使用 tanh、181 点空间谱纯 MSE、AdamW、初始学习率 0.001、StepLR 和最多 100 轮。
   沿用每 5 轮验证一次的节奏，连续 4 次验证 MSE 未下降即早停，对应 20 轮。

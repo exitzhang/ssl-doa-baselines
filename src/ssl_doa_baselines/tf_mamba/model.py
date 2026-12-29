@@ -23,16 +23,25 @@ class BiMamba(nn.Module):
     """Bidirectional Mamba over the sequence axis (forward + reversed, mean)."""
 
     def __init__(self, d_model: int, d_state: int = 16, d_conv: int = 4, expand: int = 2,
-                 scan_backend: str = "cuda", scan_pack_size: int = 16):
+                 scan_backend: str = "cuda", scan_pack_size: int = 16,
+                 *, frequency_axis: bool = False):
         super().__init__()
         from mamba_ssm import Mamba
 
         mamba_cls = Mamba
         options = {}
-        if scan_backend in {"packed_short", "aligned_short"}:
+        if frequency_axis and scan_backend == "aligned_256":
+            from .packed_scan import PaddedFrequencyMamba
+
+            mamba_cls = PaddedFrequencyMamba
+        elif not frequency_axis and scan_backend in {"packed_short", "aligned_short", "aligned_256"}:
             from .packed_scan import AlignedShortMamba, PackedShortMamba
 
-            mamba_cls = AlignedShortMamba if scan_backend == "aligned_short" else PackedShortMamba
+            if scan_backend == "packed_short":
+                mamba_cls = PackedShortMamba
+            else:
+                mamba_cls = AlignedShortMamba
+                options["pad_to_256"] = scan_backend == "aligned_256"
             options["scan_pack_size"] = scan_pack_size
         self.forward_mamba = mamba_cls(d_model=d_model, d_state=d_state, d_conv=d_conv,
                                        expand=expand, **options)
@@ -104,9 +113,11 @@ class FeatureEncoder(nn.Module):
 class TemporalMambaBlock(nn.Module):
     """Mamba along the frequency axis for every time frame (named as in [1])."""
 
-    def __init__(self, d_model: int, expand: int = 2, d_state: int = 16, d_conv: int = 4):
+    def __init__(self, d_model: int, expand: int = 2, d_state: int = 16, d_conv: int = 4,
+                 scan_backend: str = "cuda"):
         super().__init__()
-        self.bimamba = BiMamba(d_model, d_state, d_conv, expand)
+        self.bimamba = BiMamba(d_model, d_state, d_conv, expand,
+                              scan_backend=scan_backend, frequency_axis=True)
         self.norm = nn.LayerNorm(d_model)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -143,7 +154,7 @@ class TFMambaBlock(nn.Module):
     def __init__(self, d_model: int, expand: int = 2, d_state: int = 16, d_conv: int = 4,
                  scan_backend: str = "cuda", scan_pack_size: int = 16):
         super().__init__()
-        self.temporal_mamba = TemporalMambaBlock(d_model, expand, d_state, d_conv)
+        self.temporal_mamba = TemporalMambaBlock(d_model, expand, d_state, d_conv, scan_backend)
         self.frequency_mamba = FrequencyMambaBlock(
             d_model, expand, d_state, d_conv, scan_backend, scan_pack_size)
 
@@ -184,7 +195,8 @@ class TFMambaSpectrum(nn.Module):
         d_model, num_blocks, expand_factors, d_state, d_conv: backbone.
         output_dim: number of azimuth spectrum points (Q).
         activation: output activation before the LOCATA heatmap loss.
-        scan_backend: "cuda", "packed_short" (FP32) or "aligned_short" (FP32/AMP).
+        scan_backend: "cuda", "packed_short" (FP32), "aligned_short" (FP32/AMP)
+            or "aligned_256" (also pad the 253-bin and 252-token training scans).
         scan_pack_size: independent short sequences per packed scan (default 16).
     """
 
@@ -215,7 +227,7 @@ class TFMambaSpectrum(nn.Module):
             expand_factors = [2, 2, 4, 4, 8]
         if len(expand_factors) != num_blocks:
             raise ValueError("expand_factors length must equal num_blocks")
-        if scan_backend not in {"cuda", "packed_short", "aligned_short"}:
+        if scan_backend not in {"cuda", "packed_short", "aligned_short", "aligned_256"}:
             raise ValueError(f"Unsupported scan_backend: {scan_backend}")
         if (isinstance(scan_pack_size, bool) or not isinstance(scan_pack_size, int)
                 or not 2 <= scan_pack_size <= 32):

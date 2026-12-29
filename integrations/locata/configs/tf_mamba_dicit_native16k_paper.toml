@@ -21,7 +21,8 @@ d_state = 16
 d_conv = 4
 output_dim = 181
 activation = "tanh"
-scan_backend = "aligned_short"
+# CUDA training only. Use "aligned_short" to reproduce the previous scan lengths.
+scan_backend = "aligned_256"
 scan_pack_size = 7
 
 [train]

@@ -1,7 +1,7 @@
 # The Mamba projection/convolution path is adapted from mamba-ssm 2.1.0.
 # Copyright (c) 2023, Tri Dao, Albert Gu. Licensed under Apache-2.0;
 # see MAMBA_LICENSE. Changes: local short-scan packing and guarded fallback.
-"""Opt-in FP32 training backend for TF-Mamba's independent short sequences.
+"""Opt-in CUDA training backends for TF-Mamba's two sequence axes.
 
 This uses mamba-ssm's installed causal convolution and selective scan. Only
 the scan is packed: convolution and projections stay independent per row.
@@ -106,12 +106,25 @@ class PackedShortMamba(Mamba):
         return self.out_proj(y.transpose(1, 2))
 
 
+class PaddedFrequencyMamba(Mamba):
+    """Pad one causal direction after BiMamba has selected its traversal order."""
+
+    def forward(self, hidden_states, inference_params=None):
+        length = hidden_states.shape[1]
+        if (self.training and torch.is_grad_enabled() and hidden_states.is_cuda
+                and inference_params is None and length == 253):
+            padded = F.pad(hidden_states, (0, 0, 0, 256 - length))
+            return super().forward(padded)[:, :length]
+        return super().forward(hidden_states, inference_params=inference_params)
+
+
 class AlignedShortMamba(Mamba):
     """Training-only, channel-contiguous convolution and aligned scan groups."""
 
-    def __init__(self, *args, scan_pack_size=7, **kwargs):
+    def __init__(self, *args, scan_pack_size=7, pad_to_256=False, **kwargs):
         super().__init__(*args, **kwargs)
         self.scan_pack_size = scan_pack_size
+        self.pad_to_256 = pad_to_256
 
     def forward(self, hidden_states, inference_params=None):
         if (not self.training or not torch.is_grad_enabled()
@@ -161,7 +174,15 @@ class AlignedShortMamba(Mamba):
         def pack(tensor):
             return tensor.reshape(groups, span, -1).transpose(1, 2).contiguous()
 
-        y = selective_scan_fn(pack(x), delta, A, pack(B), pack(C), self.D.float(),
-                              z=pack(z), delta_bias=bias, delta_softplus=True)
+        u, B, C, z = pack(x), pack(B), pack(C), pack(z)
+        # Append only after the last reset. Never move a row boundary or
+        # introduce padding into the independent causal convolutions.
+        pad_scan = self.pad_to_256 and span == 252
+        if pad_scan:
+            u, delta, B, C, z = (F.pad(v, (0, 256 - span)) for v in (u, delta, B, C, z))
+        y = selective_scan_fn(u, delta, A, B, C, self.D.float(),
+                              z=z, delta_bias=bias, delta_softplus=True)
+        if pad_scan:
+            y = y[:, :, :span]
         out = self.out_proj(y.transpose(1, 2))
         return out.reshape(batch + padding, width, -1)[:batch, :length]

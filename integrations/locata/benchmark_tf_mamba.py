@@ -82,29 +82,33 @@ def main():
     candidate = cfg["model"].get("scan_backend", "cuda")
     if candidate == "cuda":
         candidate = "packed_short"
+    reference = "aligned_short" if candidate == "aligned_256" else "cuda"
     use_bf16 = cfg["train"].get("amp_dtype") == "bf16"
     objective = None
     if use_bf16:
-        if candidate != "aligned_short":
-            parser.error("BF16 timing requires scan_backend='aligned_short'")
+        if candidate not in {"aligned_short", "aligned_256"}:
+            parser.error("BF16 timing requires 'aligned_short' or 'aligned_256'")
         objective = adapter.tf_mamba_precision(cfg["train"], loss_fn)["training_objective"]
 
-    def check_correctness():
-        expected = make_model("cuda")
-        packed = make_model(candidate)
-        pred_ref = expected(wave)
-        loss_ref = loss_fn(pred_ref, target)
-        loss_ref.backward()
-        pred_new = packed(wave)
-        loss_new = loss_fn(pred_new, target)
-        loss_new.backward()
-        first = torch.cat([p.grad.flatten() for p in expected.parameters()])
-        second = torch.cat([p.grad.flatten() for p in packed.parameters()])
+    def forward_backward(backend, bf16):
+        model = make_model(backend)
+        with torch.autocast("cuda", enabled=bf16, dtype=torch.bfloat16):
+            pred = model(wave)
+        loss = loss_fn(pred.float(), target)
+        loss.backward()
+        grad = torch.cat([p.grad.flatten() for p in model.parameters()])
+        return pred.detach().float(), loss.detach(), grad
+
+    def check_correctness(bf16=False):
+        pred_ref, loss_ref, first = forward_backward(reference, bf16)
+        pred_new, loss_new, second = forward_backward(candidate, bf16)
         assert torch.isfinite(first).all() and torch.isfinite(second).all()
+        assert torch.isfinite(loss_ref) and torch.isfinite(loss_new)
         relative = ((first - second).norm() / first.norm().clamp_min(1e-12)).item()
-        torch.testing.assert_close(pred_new, pred_ref, atol=2e-6, rtol=2e-5)
-        assert relative < 1e-3, relative
-        return {"dtype": "float32", "strict_checkpoint_load": True,
+        if not bf16:
+            torch.testing.assert_close(pred_new, pred_ref, atol=2e-6, rtol=2e-5)
+            assert relative < 1e-3, relative
+        return {"dtype": "bfloat16" if bf16 else "float32", "strict_checkpoint_load": True,
                 "output_max_abs_difference": (pred_new - pred_ref).abs().max().item(),
                 "loss_abs_difference": (loss_new - loss_ref).abs().item(),
                 "gradient_relative_l2_difference": relative,
@@ -112,11 +116,16 @@ def main():
                 "finite_gradients": True}
 
     checks = check_correctness()
+    if use_bf16 and candidate == "aligned_256":
+        checks["bf16"] = check_correctness(bf16=True)
     gc.collect()
     torch.cuda.empty_cache()
     timings = []
-    cases = [("cuda", "float32"), (candidate, "float32")]
-    if use_bf16:
+    cases = [(reference, "float32"), (candidate, "float32")]
+    if use_bf16 and candidate == "aligned_256":
+        # Isolate padding from the pre-existing short-scan packing and AMP gains.
+        cases = [(reference, "bfloat16"), (candidate, "bfloat16")]
+    elif use_bf16:
         cases.append((candidate, "bfloat16"))
     for backend, dtype in cases:
         model = make_model(backend)
@@ -160,7 +169,8 @@ def main():
     payload = {
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "torch": torch.__version__, "gpu": torch.cuda.get_device_name(device),
-        "device": str(device), "dtype": "mixed" if use_bf16 else "float32", "wave_shape": list(wave.shape),
+        "device": str(device), "dtype": cases[0][1] if cases[0][1] == cases[-1][1] else "mixed",
+        "wave_shape": list(wave.shape),
         "seed": seed, "warmup": args.warmup, "steps": args.steps,
         "channels_last": args.channels_last,
         "timing_boundary": "GPU-resident real batch: model, loss, backward, clip_grad, optimizer; excludes data loading and H2D",

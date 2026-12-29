@@ -121,12 +121,13 @@ def test_invalid_scan_options_are_rejected(options):
         _model(**options)
 
 
-def test_scan_config_roundtrip_and_legacy_defaults(tmp_path):
-    packed = _model(scan_backend="packed_short", scan_pack_size=8)
+@pytest.mark.parametrize("backend", ["packed_short", "aligned_short", "aligned_256"])
+def test_scan_config_roundtrip_and_legacy_defaults(tmp_path, backend):
+    packed = _model(scan_backend=backend, scan_pack_size=8)
     path = tmp_path / "packed.pth"
     save_checkpoint(path, packed)
     loaded = load_model(path)
-    assert loaded.scan_backend == "packed_short"
+    assert loaded.scan_backend == backend
     assert loaded.scan_pack_size == 8
     legacy = _model()
     legacy.config.pop("scan_backend")
