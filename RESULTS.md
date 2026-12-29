@@ -1,18 +1,10 @@
 # 外部基线结果入口
 
-正式跨模型比较由具体专题报告维护，逐次运行的事实由 runs/<run>/ 中的 config、validation、eval 与 checkpoint 记录。这里提供导航，不独立维护第二张主表或临时队列状态。
+## 论文主表
 
-## 正式专题
+在 SSL 工作区查看[双声源主表](../Record/reports/maxsource2/comparison.md)和[三声源主表](../Record/reports/maxsource3/comparison.md)。每份主表比较 DICIT 真实录音、仿真 clean 和仿真 10 dB，使用对应验证集锁定的 F1@5° 阈值。缺项保持空缺，两个数据集分别评测。
 
-本机 SSL 外层存在时访问 [全部报告](../Record/reports/README.md)：
-
-- [DICIT 主汇报](../Record/reports/dicit_181_seed42/comparison.md)：报告选定的模型与 checkpoint，测试集峰值和验证锁定点分别解释。
-- 普通仿真主测试（2026-12-19 起）：新 dev-clean VAD≥0.1 edge10 的 [clean](../Record/reports/sim_dev_clean_16k_vad_thr0.1_edge10_181_seed42/comparison.md) 与 [10 dB](../Record/reports/sim_dev_clean_16k_vad_thr0.1_edge10_noise10_181_seed42/comparison.md)，两条件成对使用，选定数据与覆盖范围见 [当前选择](../Record/reports/ordinary_simulation.json)。
-- [旧最小方位间隔15° clean](../Record/reports/sim_dicitgeom_16k_vad_thr0.1_azgap15_181_seed42/comparison.md) 与 [10 dB](../Record/reports/sim_dicitgeom_16k_vad_thr0.1_azgap15_noise10_181_seed42/comparison.md) 保留为历史对照。
-
-这些专题的训练配方、前端与阈值来源按各自报告解释，不能把不同测试集或选点方法混成单一排行榜。
-
-新普通仿真主报告当前覆盖两份LearnedQuery与四个外部基线，主表使用各条件测试前冻结的验证F1@5阈值；测试峰值单列。切换只使用已有评测结果，尚未评测的模型或10°/15°容差按报告注明，不沿用旧集成绩。
+[专题对比与生成方法](../Record/benchmarks/README.md)记录历史条件、权重和指标来源。[默认仿真选择](../Record/benchmarks/ordinary_simulation.json)记录全角度 1,000 帧的固定输入。每次运行的配置、验证和测试结果见本仓库 `runs/<run>/`。
 
 ## 原始运行与历史
 
