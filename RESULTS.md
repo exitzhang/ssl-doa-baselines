@@ -1,10 +1,10 @@
 # 外部基线结果入口
 
-## 论文主表
+## 论文对比报告
 
-在 SSL 工作区查看[双声源主表](../Record/reports/maxsource2/comparison.md)和[三声源主表](../Record/reports/maxsource3/comparison.md)。每份主表比较 DICIT 真实录音、仿真 clean 和仿真 10 dB，使用对应验证集锁定的 F1@5° 阈值。缺项保持空缺，两个数据集分别评测。
+在 SSL 工作区查看[双声源报告](../Record/reports/maxsource2/comparison.md)和[三声源报告](../Record/reports/maxsource3/comparison.md)。每份报告用主表、完整指标和 PR 曲线比较 DICIT 真实录音、仿真 clean 和仿真 10 dB，使用对应验证集锁定的 F1@5° 阈值。缺项保持空缺，两个数据集分别评测。
 
-[专题研究](../Record/studies/README.md)记录历史条件、权重和指标来源。[默认仿真选择](../Record/benchmarks/ordinary_simulation.json)记录全角度 1,000 帧的固定输入。主表生成方法见[评测基准](../Record/benchmarks/README.md)。每次运行的配置、验证和测试结果见本仓库 `runs/<run>/`。
+[专题研究](../Record/studies/README.md)记录历史条件、权重和指标来源。[默认仿真选择](../Record/benchmarks/ordinary_simulation.json)记录全角度 1,000 帧的固定输入。报告生成方法见[评测基准](../Record/benchmarks/README.md)。每次运行的配置、验证和测试结果见本仓库 `runs/<run>/`。
 
 ## 原始运行与历史
 
